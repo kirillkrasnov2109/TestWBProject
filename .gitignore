@@ -1,0 +1,18 @@
+# Binaries
+/trend-service
+*.exe
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# macOS
+.DS_Store
+
+# Go
+vendor/
+
+# Env
+.env
+*.local
