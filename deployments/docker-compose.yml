@@ -1,0 +1,120 @@
+version: "3.9"
+
+services:
+  # ── Redpanda (Kafka-compatible broker) ─────────────────────────────────────
+  redpanda:
+    image: redpandadata/redpanda:v23.3.11
+    container_name: redpanda
+    command:
+      - redpanda start
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --node-id=0
+      - --kafka-addr=PLAINTEXT://0.0.0.0:29092,OUTSIDE://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://redpanda:29092,OUTSIDE://localhost:9092
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "info"]
+      interval: 10s
+      retries: 6
+      start_period: 25s
+
+  redpanda-init:
+    image: redpandadata/redpanda:v23.3.11
+    container_name: redpanda-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: >
+      bash -c "rpk topic create search.events.raw
+        --brokers redpanda:29092
+        --partitions 6
+        --replicas 1 || true"
+
+  # ── MongoDB (cold storage) ─────────────────────────────────────────────────
+  mongodb:
+    image: mongo:7.0
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      retries: 5
+      start_period: 15s
+
+  # ── PostgreSQL (stop-list + audit) ─────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_USER: trend
+      POSTGRES_PASSWORD: trend
+      POSTGRES_DB: trend
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trend"]
+      interval: 10s
+      retries: 5
+      start_period: 10s
+
+  # ── Prometheus ─────────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.2
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+
+  # ── trend-service ──────────────────────────────────────────────────────────
+  trend-service:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: trend-service
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      mongodb:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      HTTP_ADDR:         ":8080"
+      KAFKA_BROKERS:     "redpanda:29092"
+      KAFKA_RAW_TOPIC:   "search.events.raw"
+      KAFKA_GROUP_ID:    "trend-service"
+      MONGO_URI:         "mongodb://mongodb:27017"
+      MONGO_DATABASE:    "trend_service"
+      POSTGRES_DSN:      "postgres://trend:trend@postgres:5432/trend?sslmode=disable"
+      WINDOW_SECONDS:    "300"
+      SNAPSHOT_INTERVAL: "10s"
+      TOP_K:             "100"
+      ACTOR_QUERY_LIMIT: "5"
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/live"]
+      interval: 10s
+      retries: 5
+
+volumes:
+  mongo_data:
+  pg_data:
