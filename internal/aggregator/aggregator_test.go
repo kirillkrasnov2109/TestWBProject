@@ -209,6 +209,37 @@ func TestAggregator_ExpireBucket_DedupSetCleaned(t *testing.T) {
 	}
 }
 
+// ── Configurable window length ──────────────────────────────────────────────
+
+func TestAggregator_CustomWindow_EvictsAfterWindow(t *testing.T) {
+	// Окно 5 секунд: событие должно жить ≤ 5 с и вытесняться позже.
+	a := NewAggregatorWithWindow(3, 5)
+	add(t, a, evt("e1", "iphone", "actor-1"))
+
+	// Через 3 секунды событие ещё в окне.
+	withinSnap := a.BuildSnapshot(time.Now().Add(3*time.Second), buildCfg(10, nil))
+	if len(withinSnap.Items) != 1 {
+		t.Fatalf("within 5s window: want 1 item, got %d", len(withinSnap.Items))
+	}
+
+	// Через 6 секунд событие вытеснено.
+	a.ExpireOldBuckets(time.Now().Add(6 * time.Second))
+	afterSnap := a.BuildSnapshot(time.Now().Add(6*time.Second), buildCfg(10, nil))
+	if len(afterSnap.Items) != 0 {
+		t.Errorf("after 5s window: want 0 items, got %d", len(afterSnap.Items))
+	}
+}
+
+func TestAggregator_CustomWindow_NonPositiveDefaults(t *testing.T) {
+	// windowSeconds <= 0 → дефолтное окно (300 бакетов), агрегатор рабочий.
+	a := NewAggregatorWithWindow(3, 0)
+	add(t, a, evt("e1", "iphone", "actor-1"))
+	snap := a.BuildSnapshot(time.Now(), buildCfg(10, nil))
+	if len(snap.Items) != 1 {
+		t.Fatalf("default window: want 1 item, got %d", len(snap.Items))
+	}
+}
+
 // ── Stop-list filtering ───────────────────────────────────────────────────────
 
 func TestAggregator_StopList_ExcludesKey(t *testing.T) {

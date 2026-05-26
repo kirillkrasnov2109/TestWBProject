@@ -1,289 +1,515 @@
 # Design Document — trend-service
 
-## 1. Problem Statement
-
-The marketplace homepage needs a **«Сейчас ищут»** (Trending Now) widget that shows the top-N most popular search queries from the last 5 minutes. Requirements from the product team:
-
-- Real-time: the widget must reflect changes within seconds, not minutes.
-- High read throughput: the widget appears on every page load; reads outpace writes by 10–50×.
-- Dynamic stop-list: marketing can hide queries without a service restart.
-- Anti-abuse: bot or competitor query spam must not corrupt the trending top.
-- At-least-once delivery: the upstream search service writes to Kafka; the consumer may restart.
+> Проектный документ сервиса агрегации поисковых трендов для виджета «Сейчас ищут».
+> Соответствует коду модуля `github.com/kirillkrasnov2109/TestWBProject`.
 
 ---
 
-## 2. Functional Requirements
+## 1. Цель системы
 
-| # | Requirement |
-|---|---|
-| FR-1 | Consume a stream of raw search events from Kafka topic `search.events.raw`. |
-| FR-2 | Return the Top-N distinct search queries by popularity over the last 5 minutes. |
-| FR-3 | Support a dynamic stop-list: queries matching any active rule must be excluded from the trending top without a service restart. |
-| FR-4 | Suppress bot-driven query spikes from the trending top via per-actor score capping and an anomaly filter. |
-| FR-5 | Persist cold-storage copies of raw and classified events to MongoDB for audit and analytics. |
-| FR-6 | Expose Prometheus metrics for all subsystems. |
-| FR-7 | Expose readiness and liveness probes for orchestration. |
+`trend-service` обеспечивает работу виджета **«Сейчас ищут»** на витрине маркетплейса:
+показывает Top-N самых популярных поисковых запросов за последнее скользящее окно
+(по умолчанию — 5 минут).
 
----
+Ключевые свойства, которые система обязана гарантировать:
 
-## 3. Non-Functional Requirements
-
-| # | Requirement | Target |
-|---|---|---|
-| NFR-1 | Read latency (GET /v1/trends) p95 | < 50 ms |
-| NFR-2 | Read latency (GET /v1/trends) p99 | < 100 ms |
-| NFR-3 | Event-to-top freshness p95 | < `SNAPSHOT_INTERVAL` + 3 s |
-| NFR-4 | Throughput (reads) | 10–50× ingestion rate |
-| NFR-5 | Hot window memory | Bounded: O(unique_queries × window_buckets) |
-| NFR-6 | No managed cloud services | Self-hosted stack only |
+- **Near-real-time.** Изменение популярности запросов отражается в виджете за секунды,
+  а не минуты — за счёт пересборки снимка с коротким интервалом.
+- **Высокая нагрузка на чтение.** Виджет рендерится почти на каждой странице, поэтому
+  чтения значительно превосходят записи. **Путь чтения API оптимизирован под highload.**
+- **Динамический стоп-лист.** Контент-модерация скрывает запросы из трендов без рестарта
+  и без передеплоя сервиса.
+- **Устойчивость к накрутке.** Спам ботов или конкурентов не должен искажать топ.
+- **At-least-once доставка.** Источник пишет события в Kafka; консьюмер может перезапускаться
+  и при этом не теряет и не задваивает вклад событий в окно.
 
 ---
 
-## 4. Architecture
+## 2. Границы системы
+
+`trend-service` — это **один Go-сервис (один бинарь)**, а не набор микросервисов.
+Внутри он разделён на пакеты по ответственности, но деплоится как единое приложение.
+
+Что **входит** в зону ответственности сервиса:
+
+- Потребление сырых событий из Kafka-топика `search.events.raw`.
+- Классификация и нормализация запросов **в коде Go**.
+- Подсчёт популярности в скользящем окне в оперативной памяти.
+- Периодическая сборка и публикация предвычисленного Top-N снимка.
+- HTTP API: тренды, статистика по запросу, управление стоп-листом, probes, метрики.
+- Запись «холодных» копий событий и снимков в MongoDB.
+- Хранение и аудит правил стоп-листа в PostgreSQL.
+
+Что **не входит** (внешние зависимости и смежные системы):
+
+- Сервис поиска — внешний продьюсер, источник событий. Контракт — JSON в Kafka.
+- Kafka / Redpanda — брокер сообщений (буфер и точка восстановления).
+- MongoDB — холодное хранилище логов и снимков.
+- PostgreSQL — control-plane стоп-листа.
+- Prometheus / Grafana — сбор и визуализация метрик.
+- Хеширование PII (user_id, ip и т.д.) выполняется **до** попадания события в топик;
+  сервис работает только с уже хешированными идентификаторами.
+
+---
+
+## 3. Функциональные требования
+
+| #     | Требование                                                                                          |
+|-------|-----------------------------------------------------------------------------------------------------|
+| FR-1  | Потреблять поток сырых событий из Kafka-топика `search.events.raw`.                                  |
+| FR-2  | Возвращать Top-N различных запросов по популярности за последнее окно (по умолчанию 5 минут).        |
+| FR-3  | Поддерживать динамический стоп-лист: совпавшие запросы исключаются из трендов без рестарта сервиса.  |
+| FR-4  | Подавлять накрутку: ограничивать вклад одного актора и отфильтровывать аномальные всплески.          |
+| FR-5  | Сохранять холодные копии сырых и классифицированных событий в MongoDB для аудита и аналитики.        |
+| FR-6  | Сохранять предвычисленные снимки для исторического воспроизведения и восстановления.                 |
+| FR-7  | Отдавать живую статистику по конкретному запросу (`GET /v1/queries/stats`).                          |
+| FR-8  | Экспонировать метрики Prometheus по всем подсистемам.                                                |
+| FR-9  | Экспонировать liveness/readiness-пробы для оркестратора.                                             |
+
+---
+
+## 4. Нефункциональные требования
+
+| Атрибут            | Цель / характеристика                                                                       |
+|--------------------|---------------------------------------------------------------------------------------------|
+| Латентность чтения | `GET /v1/trends` — единичный `atomic.Load` + сериализация JSON. **Без обращения к БД.**      |
+| Пропускная способность чтения | Чтение не конкурирует с записью за блокировки; масштабируется горизонтально.      |
+| Свежесть данных    | Возраст снимка ≤ `SNAPSHOT_INTERVAL` (по умолчанию 30 с; в docker-compose — 10 с).           |
+| Точность окна      | Скользящее окно с дискретностью 1 секунда (300 бакетов на 5 минут).                          |
+| Идемпотентность    | Повторная доставка события не задваивает счётчики (dedup по `event_id` + `_id` в MongoDB).   |
+| Доступность чтения | Снимок восстанавливается при старте из MongoDB → API не отдаёт пустоту после рестарта.       |
+| Наблюдаемость      | Prometheus-метрики на каждой границе: консьюмер, классификатор, hot/cold storage, HTTP, стоп-лист. |
+| Конфигурируемость  | Все параметры — через переменные окружения; без пересборки.                                  |
+
+---
+
+## 5. Архитектура
+
+Один процесс, несколько внутренних подсистем. Жирным выделен горячий путь чтения.
 
 ```
-Search service
-      │  JSON over Kafka topic: search.events.raw
-      ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  Consumer (kafka-go, manual offset commit)                                   │
-│                                                                              │
-│  For each message:                                                           │
-│    1. JSON decode → SearchEventRaw                                           │
-│    2. Validate (event_id, occurred_at, query, actor identity)                │
-│    3. InsertRaw → MongoDB raw_search_logs  (idempotent _id=event_id)        │
-│    4. Classify  → SearchEventClassified (ExactKey, ActorKey, Category)      │
-│    5. InsertClassified → MongoDB classified_search_logs                     │
-│    6. AddEvent  → Aggregator (hot window)                                   │
-│    7. Commit Kafka offset                                                    │
-│                                                                              │
-│  On MongoDB error: do NOT commit → message re-delivered (at-least-once)     │
-│  On classifier nil: commit and skip (permanent failure, bad query)          │
-└─────────────────────────────┬────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  Aggregator  (300 × 1s ring buffer)                                          │
-│                                                                              │
-│  rawTotals    map[exact_key]int64                                            │
-│  actorContrib map[exact_key]map[actor_key]int64                              │
-│  dedupSet     map[event_id]struct{}                                          │
-│  topSnap      atomic.Pointer[TrendSnapshot]                                  │
-└──────────────────────────┬───────────────────────────────────────────────────┘
-                           │ every SNAPSHOT_INTERVAL
-                           ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  Snapshot Builder (goroutine in app.go)                                      │
-│                                                                              │
-│  1. BuildSnapshot:                                                           │
-│       • Expire stale buckets                                                 │
-│       • Copy totals under Mutex                                              │
-│       • Cap each actor's contribution at ACTOR_QUERY_LIMIT                  │
-│       • Exclude stop-listed keys                                             │
-│       • Apply anomaly filter (raw/unique_actors > threshold → suppress)     │
-│       • Sort by score desc, lexicographic tie-break                         │
-│       • Truncate to TOP_K                                                    │
-│  2. SaveSnapshot → MongoDB trend_snapshots                                   │
-│  3. On success: Aggregator.LoadSnapshot → atomic.Pointer.Store()            │
-│  4. On error:   keep previous snapshot (degraded mode)                       │
-└──────────────────────────┬───────────────────────────────────────────────────┘
-                           │ atomic.Pointer.Load()
-                           ▼
-                  GET /v1/trends  →  JSON encode  →  client
+                        ┌──────────────────────────────────────────────┐
+   search-service ──▶   │  Kafka / Redpanda  topic: search.events.raw   │
+   (внешний)            └───────────────────────┬──────────────────────┘
+                                                │ FetchMessage (manual commit)
+                                                ▼
+   ┌─────────────────────────────────────────────────────────────────────────┐
+   │ trend-service (один Go-бинарь)                                            │
+   │                                                                           │
+   │   consumer.Pipeline (синхронно, at-least-once)                            │
+   │     decode → validate → InsertRaw(Mongo) → Classify(Go)                   │
+   │            → InsertClassified(Mongo) → Aggregator.AddEvent                │
+   │                                              │                            │
+   │                                              ▼                            │
+   │   aggregator (RAM, hot storage)                                           │
+   │     кольцо из 300 секундных бакетов + бегущие суммы                       │
+   │                         │                          ▲                      │
+   │        snapshot builder │ (тикер)                  │ AddEvent             │
+   │        BuildSnapshot ───┘                          │                      │
+   │             │ atomic.Store(topSnap)                                       │
+   │             ▼                                                             │
+   │   ►► GET /v1/trends → atomic.Load(topSnap) → JSON  ◀◀  (горячий путь)      │
+   │                                                                           │
+   │   HTTP API (chi): /v1/trends, /v1/queries/stats, /v1/stop-list,           │
+   │                   /metrics, /live, /ready                                 │
+   └───────┬───────────────────────────────┬───────────────────────┬──────────┘
+           │                               │                       │
+           ▼                               ▼                       ▼
+     MongoDB (cold)                  PostgreSQL                Prometheus
+     raw / classified /              stop_list_rules +         scrape /metrics
+     snapshots / suppressed          audit_log
 ```
 
-### Package responsibilities
-
-| Package | Responsibility |
-|---|---|
-| `model` | Shared types (SearchEventRaw, SearchEventClassified, TrendSnapshot, StopListRule). No logic, no internal imports. |
-| `config` | Env-var loading with typed defaults. |
-| `normalize` | Canonical query form: lowercase + collapse whitespace + ё→е + NFC + max 128 runes. |
-| `classify` | ExactKey, LemmaKey, ActorKey derivation + category stub. |
-| `aggregator` | 300-bucket ring, running totals, dedupSet, atomic snapshot pointer, BuildSnapshot, QueryStats. |
-| `stoplist` | Matcher (hot RWMap + token/phrase/regex index), Service (coords matcher ↔ PostgreSQL repo). |
-| `storage` | MongoDB repositories (raw, classified, snapshots), PostgreSQL stop-list + audit. |
-| `consumer` | kafka-go reader wrapper; per-message Pipeline; manual offset commits. |
-| `metrics` | promauto-registered Prometheus counters/histograms/gauges for all subsystems. |
-| `httpapi` | chi router; handlers for /v1/trends, /v1/queries/stats, /v1/stop-list, /live, /ready, /metrics. |
-| `app` | Composition root: wires all packages, owns goroutine lifecycle, registers GaugeFunc metrics. |
+Корень композиции — `internal/app/app.go`: подключает хранилища, поднимает агрегатор,
+запускает сборщик снимков, консьюмер и HTTP-сервер, обеспечивает graceful shutdown.
 
 ---
 
-## 5. Hot and Cold Storage
+## 6. Поток обработки события (write path)
 
-### Hot storage — Aggregator
+Обработка одного сообщения выполняется **синхронно** в `consumer.Pipeline.Process`.
+Смещение Kafka коммитится только после успешного прохождения всех шагов — это и есть
+гарантия at-least-once.
 
-The Aggregator lives entirely in process memory. It must be fast enough for both the write path (Kafka throughput) and the read path (GET /v1/trends at 10–50× ingestion rate).
-
-**Key invariants:**
-- `rawTotals[key]` = sum of all raw_counts across all live buckets for `key`.
-- `actorContrib[key][actor]` = sum of that actor's events across live buckets.
-- On bucket eviction (`advance()`), its data is subtracted from both maps and its event IDs removed from `dedupSet`. This keeps totals always current without a full recompute.
-- `topSnap` is updated only after a successful MongoDB persist (degraded mode: keep previous snapshot on error).
-
-### Cold storage — MongoDB
-
-Three collections, none on the read path of GET /v1/trends:
-
-| Collection | Purpose | Retention |
-|---|---|---|
-| `raw_search_logs` | Audit trail of all raw events. Unique index on `_id=event_id`. | TTL 7 days |
-| `classified_search_logs` | Classified events for analytics. | TTL 30 days |
-| `trend_snapshots` | Historical snapshots. Used for warm-restart seeding. | Indefinite |
-
-MongoDB writes are **synchronous within the pipeline** — if MongoDB is down, the Kafka offset is not committed and the message is retried. This is deliberate: we prefer backpressure over silent data loss in cold storage.
-
-### Control plane — PostgreSQL
-
-Single table `stop_list_rules` with soft-delete (`deleted_at TIMESTAMPTZ NULL`) and an `audit_log` table. PostgreSQL is the source of truth for stop-list rules; the in-memory Matcher is a read cache populated at startup and updated on every API mutation.
-
----
-
-## 6. Why GET /v1/trends Reads Only RAM
-
-The critical design choice. The read path is:
-
-```go
-snap := agg.GetSnapshot()   // atomic.Pointer.Load() — ~0.26 ns
-items := snap.Items[:limit] // slice header copy
-json.Encode(w, response)    // O(limit) allocation
+```
+Kafka message
+   │
+   ├─ json.Unmarshal              ─ ошибка ⇒ ErrSkipMessage (commit, не ретраить)
+   ├─ OccurredAt fallback         ─ если пусто: msg.Time, затем time.Now()
+   ├─ Validate()                  ─ невалидно ⇒ ErrSkipMessage (commit)
+   ├─ RawLogs.InsertRaw (Mongo)   ─ ошибка ⇒ транзиент (НЕ коммитить, ретрай)
+   ├─ Classifier.Classify (Go)    ─ nil (пустой ключ) ⇒ ErrSkipMessage (commit)
+   ├─ ClassLogs.InsertClassified  ─ ошибка ⇒ транзиент (ретрай)
+   └─ Aggregator.AddEvent (RAM)   ─ ошибка ⇒ транзиент (ретрай)
+   │
+   ▼ nil ⇒ CommitMessages (offset committed)
 ```
 
-There is no mutex, no database query, no computation. The pre-built snapshot is stored as an `atomic.Pointer[TrendSnapshot]` — a lock-free single-word CAS operation. This means:
+Семантика коммита (см. `consumer.Consumer.Run`):
 
-- **GET /v1/trends throughput scales linearly with CPU cores.** Multiple goroutines read concurrently with zero contention.
-- **GET /v1/trends latency is dominated by JSON serialization**, not any infrastructure.
-- **Benchmark result:** `BenchmarkGetSnapshot 0.26 ns/op, 0 allocs` — the atomic load is essentially free. Total request latency (including JSON) is in the low microseconds on localhost.
+| Результат `Process`     | Действие        | Смысл                                   |
+|-------------------------|-----------------|-----------------------------------------|
+| `nil`                   | commit          | Успешно обработано.                     |
+| `ErrSkipMessage`        | commit          | Постоянный сбой — повтор бессмысленен.  |
+| любая другая ошибка     | **не** commit   | Транзиент (БД недоступна) — будет ретрай.|
 
-The cost: the snapshot is stale by up to `SNAPSHOT_INTERVAL`. For a trending widget, staleness of 10–30 seconds is imperceptible to users.
-
----
-
-## 7. Why MongoDB Is Cold Storage, Not the Classifier Engine
-
-An alternative design would query MongoDB for trend counts on each GET /v1/trends request. This was rejected because:
-
-1. **Latency**: MongoDB aggregation pipeline for 5 minutes of events would take 5–50 ms even with indexes — failing NFR-1/NFR-2.
-2. **Throughput**: At 10–50× reads/writes, MongoDB would become the bottleneck even with replicas.
-3. **Separation of concerns**: Cold storage is for audit and analytics. It can accept some latency and even temporary unavailability (degraded mode). The hot window cannot.
-
-MongoDB's role: durable audit log that survives service restarts, supports analytics queries, and enables snapshot seeding on warm restart.
+Идемпотентность при повторной доставке после транзиента обеспечивается:
+- `InsertRaw` подавляет ошибку duplicate-key (`_id == event_id`);
+- агрегатор отбрасывает повтор по `event_id` в пределах окна (`dedupSet`).
 
 ---
 
-## 8. Snapshot Design
+## 7. Поток получения топа (read path)
 
-### Why pre-build the snapshot?
+`GET /v1/trends` — самый частый запрос и одновременно самый дешёвый.
 
-Instead of computing Top-K on each GET /v1/trends, a background goroutine builds and atomically swaps the snapshot every `SNAPSHOT_INTERVAL`. This decouples:
+```
+GET /v1/trends?limit=N&match=exact
+   │
+   ├─ валидация параметров (match=exact, 0 < limit ≤ min(maxLimit, TopK))
+   ├─ snap := provider.GetSnapshot()      ── atomic.Load(topSnap), 0 аллокаций
+   ├─ items = snap.Items[:limit]          ── срез предсортированного списка
+   └─ writeJSON(snap.meta + items)        ── сериализация
+```
 
-- **Write throughput**: AddEvent is a mutex-protected map increment (~785 ns/op).
-- **Read throughput**: GetSnapshot is a single atomic load (~0.26 ns/op).
-- **Computation**: BuildSnapshot (sort + filter for 1000 unique queries) takes ~1.25 ms — acceptable at 10 s intervals, invisible to readers.
+Принципиальные свойства:
 
-### Snapshot content
+- **`GET /v1/trends` не сканирует базы данных** — ни MongoDB, ни PostgreSQL, ни Kafka.
+  Читается единственный атомарный указатель на готовый снимок в RAM.
+- **Снимок не сортируется на каждый запрос** — Top-N уже отсортирован и обрезан на этапе
+  сборки снимка (раз в `SNAPSHOT_INTERVAL`). Запрос лишь берёт префикс готового среза.
+- Чтение не берёт мьютексов и не конкурирует с записью: писатель публикует новый снимок
+  через `atomic.Store`, читатели видят либо старый, либо новый указатель целиком.
 
-```go
-type TrendSnapshot struct {
-    SnapshotID        string      // unique ID for tracing
-    GeneratedAt       time.Time   // wall clock at build time
-    WindowFrom/To     time.Time   // exact window boundaries
-    WindowSec         int         // configured window length
-    MatchMode         string      // "exact" (token/lemma planned)
-    ClassifierVersion string      // rule-set version for audit
-    StopListVersion   int64       // monotonic mutation counter
-    AntiAbuseVersion  string      // parameters for audit
-    Items             []TrendItem // pre-sorted, pre-ranked
+`GET /v1/queries/stats?query=...` — отдельный endpoint для живой (не снимочной) статистики
+по одному запросу: нормализует запрос и берёт текущие значения из агрегатора под коротким
+мьютексом. Предназначен для инспекции/отладки, не для highload-потока витрины.
+
+---
+
+## 8. Контракт Kafka-события
+
+Топик: `search.events.raw`. Кодировка: **JSON UTF-8, одно событие на сообщение**
+(`model.SearchEventRaw`).
+
+```json
+{
+  "event_id":        "f1d2...-uuid-v4",
+  "occurred_at":     "2026-05-27T10:15:30.123Z",
+  "query":           "Кроссовки Nike",
+  "user_id_hash":    "sha256...",
+  "session_id":      "sess-abc",
+  "device_id_hash":  "sha256...",
+  "ip_hash":         "sha256...",
+  "user_agent_hash": "sha256...",
+  "source":          "mobile_app",
+  "region":          "RU-MOW",
+  "locale":          "ru-RU"
 }
 ```
 
-The version fields allow correlating a snapshot with the exact stop-list and classifier state that produced it — important for debugging "why did query X disappear from the top?"
+Правила валидации (`SearchEventRaw.Validate`):
 
-### Degraded mode
+| Поле          | Требование                                                                  |
+|---------------|-----------------------------------------------------------------------------|
+| `event_id`    | Обязателен. UUID v4, служит `_id` в MongoDB (идемпотентность).              |
+| `occurred_at` | Авторитетное время из сервиса поиска. При отсутствии — `msg.Time`, затем `now`. |
+| `query`       | Обязателен, непустой после `TrimSpace`.                                      |
+| актор         | Обязателен хотя бы один: `user_id_hash`, `session_id`, `device_id_hash`, `ip_hash`. |
 
-If MongoDB `SaveSnapshot` fails, the previous snapshot remains in `topSnap`. The service continues serving the last known-good state rather than returning an error. The `trend_snapshot_persist_errors_total` counter alerts on this condition.
-
----
-
-## 9. Anti-Abuse Logic
-
-Two independent layers, applied at different stages:
-
-### Layer 1 — Per-actor score capping (in Aggregator.BuildSnapshot)
-
-Each actor's contribution to a query's score is capped at `ACTOR_QUERY_LIMIT`:
-```
-score(query) = Σ min(actor_count, ACTOR_QUERY_LIMIT)
-```
-
-This does NOT suppress the query from the top — it just limits how much a single source can inflate the score. A legitimate query with 1000 organic users each searching once scores `1000`. A bot with one actor searching 10000 times scores `ACTOR_QUERY_LIMIT`.
-
-`raw_count` is always uncapped and available for analytics.
-
-### Layer 2 — Anomaly threshold (in Aggregator.BuildSnapshot)
-
-```
-if raw_count / unique_actors > AnomalyThreshold → suppress from snapshot
-```
-
-Default threshold: 50. This catches coordinated abuse from a small cluster of actors (e.g., 5 actors × 1000 events each → ratio = 1000 > 50 → suppressed).
-
-Organic viral trends (e.g., a celebrity wearing a brand): many unique actors each searching a few times → ratio stays low → NOT suppressed.
-
-**Risk of false positive:** a very niche query organically searched many times by the same small set of super-fans. The threshold (50) is intentionally high to minimize this. It is configurable.
-
-### Why not hard-block at ingestion?
-
-Hard-blocking at the consumer level would mean the raw_count in MongoDB doesn't reflect the true volume — losing analytics signal. By capping at score-computation time, we preserve full audit trail while protecting the trending top.
+`occurred_at` — это **время события**, а не время записи в Kafka. Оно важно для корректности
+окна при лаге консьюмера и при восстановлении.
 
 ---
 
-## 10. Recovery After Restart
+## 9. Классификация запроса
 
-### Hot window
+**Логика классификации версионируется в коде Go** (`internal/classify`, `Version = "rule-based-v1"`),
+а не в базе данных. **MongoDB не является движком классификации** — она лишь хранит результат
+(`classified_search_logs`).
 
-The in-memory ring buffer is lost on restart. Recovery options:
+Шаги `Classifier.Classify` (см. `classifier.go`):
 
-**Option A (implemented):** On startup, load the last persisted snapshot from MongoDB into `topSnap`. The widget shows the last known-good top until the first BuildSnapshot cycle completes. With `SNAPSHOT_INTERVAL=10s`, the widget is accurate again within 10 seconds.
+1. **Нормализация** запроса → `ExactKey` (см. раздел 10). Если результат пуст — событие
+   пропускается (`nil`).
+2. **Токенизация** + **лемматизация**. Текущая реализация лемматизатора — `IdentityLemmatizer`
+   (заглушка): интерфейс `Lemmatizer` готов под подключение настоящего морфологического анализа
+   без изменения остального кода.
+3. **Определение категории** по правилам-подстрокам (`detectCategory`): первое совпадение
+   побеждает; иначе `"unknown"`. Текущие правила демонстрационные
+   (`electronics.smartphones`, `fashion.shoes`).
+4. Простановка `ClassifierVersion` в каждое событие.
 
-**Option B (not implemented):** Replay the last 5 minutes of `classified_search_logs` from MongoDB to reconstruct the hot window. This gives an accurate count immediately but adds startup latency. Trade-off: complexity vs. accuracy of the first few seconds.
-
-### Stop-list
-
-PostgreSQL is the source of truth. On startup, `stopListSvc.LoadCache()` re-seeds the in-memory Matcher. No data loss on restart.
-
-### Kafka offsets
-
-Consumer group offsets are committed only after successful processing. On restart, the consumer re-reads from the last committed offset. Idempotent processing handles duplicate delivery:
-- MongoDB: unique `_id = event_id` index silently ignores duplicates.
-- Aggregator: `dedupSet` ignores duplicate event IDs within the window.
-
----
-
-## 11. Failure Modes
-
-| Component | Failure | Behaviour |
-|---|---|---|
-| **Kafka down** | Consumer cannot fetch | Retries with backoff. GET /v1/trends serves stale snapshot. |
-| **MongoDB write down** | Pipeline step 3 or 5 fails | Kafka offset not committed. Message retried. Consumer lag grows. |
-| **MongoDB snapshot persist down** | BuildSnapshot.SaveSnapshot fails | Degraded mode: previous snapshot kept. Alert via `trend_snapshot_persist_errors_total`. |
-| **PostgreSQL down at startup** | LoadCache fails | Service starts with empty stop-list and logs a warning. Continues serving. |
-| **PostgreSQL down during API** | stop-list mutation fails | 500 returned. In-memory Matcher unchanged. |
-| **Service restart** | Hot window lost | Widget serves last persisted snapshot for up to `SNAPSHOT_INTERVAL`. |
-| **OOM / process crash** | All in-memory state lost | Same as restart. MongoDB retains audit history. |
+Версия классификатора кладётся в каждый `SearchEventClassified` и в `TrendSnapshot`, чтобы снимок
+можно было однозначно сопоставить с алгоритмом, которым он построен. Изменение правил или
+нормализации требует bump версии.
 
 ---
 
-## 12. Future Improvements
+## 10. Полное совпадение `exact_key`
 
-| # | Improvement | Rationale |
-|---|---|---|
-| 1 | **Token/lemma match mode** | `GET /v1/trends?match=lemma` groups morphological variants (`кроссовки` / `кроссовок`). Requires a real lemmatizer (currently stub). |
-| 2 | **Window replay on startup** | Reconstruct hot window from MongoDB `classified_search_logs` on start → accurate top from second 0. |
-| 3 | **Horizontal scaling** | Replace in-process Aggregator with Redis HyperLogLog (unique_actors) + sorted set (score). Enables multi-instance deployment. |
-| 4 | **Configurable anomaly threshold per query** | Some queries have legitimately high per-actor repetition (e.g., price-watch bots for a user's saved search). A per-query override table would reduce false positives. |
-| 5 | **Grafana dashboard** | Pre-built dashboard JSON for operational observability. |
-| 6 | **gRPC API** | Lower overhead for internal service-to-service calls vs JSON/HTTP. |
-| 7 | **Partitioned Kafka consumer group** | Multiple consumer instances each owning a subset of partitions, with a Redis merge layer. Scales ingestion throughput. |
-| 8 | **Real-time stop-list Kafka events** | Publish stop-list mutations to a Kafka topic so all consumer instances update their in-memory cache simultaneously. |
+`exact_key` — канонический ключ для подсчёта в окне и для exact-матчинга стоп-листа.
+Формируется функцией `normalize.Query` детерминированно:
+
+1. `TrimSpace` краёв.
+2. Unicode-нормализация **NFC** (составные символы → канонические).
+3. Приведение к нижнему регистру (Unicode-aware, корректно для кириллицы).
+4. Замена **`ё` → `е`** (орфографическая эквивалентность в русском).
+5. Схлопывание внутренних пробельных последовательностей в один пробел.
+6. Удаление управляющих и непечатаемых символов.
+7. Усечение до `maxQueryLen = 128` рун.
+
+Пустой или полностью непечатаемый вход даёт пустую строку (событие отбрасывается).
+
+Следствие: запросы, различающиеся только регистром, лишними пробелами или написанием `ё/е`,
+сводятся к одному `exact_key` и считаются как один тренд; в остальном — различны.
+Режим `match` в API на текущий момент поддерживает только `exact` (поля `MatchMode` и `LemmaKey`
+зарезервированы под будущий lemma-режим).
+
+---
+
+## 11. Hot storage (RAM)
+
+Горячее хранилище — `internal/aggregator`. Это in-memory структура, держащая всё скользящее
+окно и атомарно публикующая готовый снимок.
+
+**Кольцо бакетов.** Один бакет на секунду; длина кольца = `WINDOW_SECONDS` (по умолчанию 300,
+т.е. окно 5 минут с секундной дискретностью). Размер задаётся в `NewAggregatorWithWindow`, поэтому
+реальное окно всегда согласовано с конфигом и с метаданными снимка (`window_sec`). Головной бакет
+принимает новые события; `advance()` прокручивает кольцо до текущей секунды и вытесняет устаревшие
+бакеты.
+
+**Бегущие суммы.** Чтобы не пересчитывать всё окно на каждый запрос:
+- `rawTotals[exactKey]` — суммарное число событий по ключу;
+- `actorContrib[exactKey][actorKey]` — вклад каждого актора;
+- `dedupSet[event_id]` — множество для дедупликации в пределах окна.
+
+При вытеснении бакета `evict()` **вычитает** его вклад из бегущих сумм и чистит `dedupSet`
+(O(размер бакета)), без полного пересчёта окна.
+
+**Запись (`AddEvent`).** Под `sync.Mutex`: `advance` → проверка дедупа → инкремент счётчиков
+текущего бакета и бегущих сумм.
+
+**Публикация (`topSnap`).** `atomic.Pointer[TrendSnapshot]`. Чтение API — это `topSnap.Load()`
+без блокировки. До первой сборки хранит пустой снимок (никогда не nil).
+
+Производительность (бенчмарки `go test -bench`):
+
+| Операция                       | Латентность   | Аллокации     |
+|--------------------------------|---------------|---------------|
+| `GetSnapshot` (read, hot path) | ~0.26 ns/op   | 0 allocs/op   |
+| `AddEvent` (write)             | ~0.7 µs/op    | ~4 allocs/op  |
+| `BuildSnapshot` (1000 ключей)  | ~1 ms/op      | —             |
+
+---
+
+## 12. Cold storage (MongoDB)
+
+MongoDB — холодное хранилище для аудита, аналитики и восстановления. **Не находится на горячем
+пути чтения** и **не выполняет классификацию**.
+
+Коллекции:
+
+| Коллекция                | Назначение                                            | `_id`        |
+|--------------------------|-------------------------------------------------------|--------------|
+| `raw_search_logs`        | Сырые события как пришли из Kafka.                    | `event_id`   |
+| `classified_search_logs` | Результат классификации (Go).                         | `event_id`   |
+| `trend_snapshots`        | Предвычисленные Top-N снимки (история виджета).        | `snapshot_id`|
+| `suppressed_queries`     | События, подавленные анти-абузом (для разбора).       | авто         |
+
+`_id == event_id` для логов даёт идемпотентную запись: повторная доставка не создаёт дубль
+(ошибка duplicate-key подавляется в `InsertRaw`). Индексы создаются на старте
+(`EnsureMongoIndexes`); пустые снимки не сохраняются (`SaveSnapshot` отбрасывает `len(items)==0`).
+
+---
+
+## 13. Stop-list (PostgreSQL)
+
+Стоп-лист — это control-plane контент-модерации. Источник истины — PostgreSQL; на горячем пути
+работает in-memory `Matcher`.
+
+**Хранение (PostgreSQL).** Таблица `stop_list_rules` (мягкое удаление через `deleted_at`)
+и `stop_list_audit_log` (каждая мутация фиксируется для аудита и отката). Схема создаётся
+`MigratePostgres` на старте.
+
+**Типы правил** (`Matcher.Match`):
+
+| Тип      | Семантика                                              | Сложность |
+|----------|--------------------------------------------------------|-----------|
+| `exact`  | `normalized_query == value`                            | O(1) hash |
+| `token`  | `value` — целое слово (по границам пробелов) в запросе | O(токенов)|
+| `phrase` | `value` — непрерывная подстрока запроса                | O(фраз)   |
+| `regex`  | RE2-выражение совпадает где-либо в запросе             | O(regex)  |
+
+**Динамическое применение без рестарта.** Правила добавляются/удаляются через `/v1/stop-list`;
+`Matcher.Reload` атомарно заменяет все структуры под write-lock и инкрементит монотонный `version`.
+Стоп-лист применяется **на этапе сборки снимка** (`BuildConfig.Exclude = sl.Match`): запросы
+продолжают считаться в агрегаторе, но исключаются из публикуемого Top-N. Поэтому изменение
+стоп-листа отражается уже в следующем снимке — без передеплоя и без пере-ингеста. `StopListVersion`
+записывается в снимок для прослеживаемости того, какой набор правил применялся.
+
+---
+
+## 14. Snapshot Builder
+
+Отдельная горутина (`app.runSnapshotBuilder`) с тикером `SNAPSHOT_INTERVAL`. На каждом тике
+вызывает `buildAndPublishSnapshot`:
+
+```
+BuildSnapshot(now, cfg):
+   ── под mutex ──
+   advance(now)                          прокрутить кольцо
+   копировать rawTotals, actorContrib    локально
+   ── mutex отпущен ──
+   для каждого ключа:
+       score = Σ min(actorCount, actorCap)        ← кап вклада на актора
+       если Exclude(key) (стоп-лист)              → пропустить
+       если raw/unique_actors > AnomalyThreshold  → подавить
+   sort по score desc, при равенстве — по ключу
+   обрезать до TopK, проставить Rank
+```
+
+Затем:
+1. Если снимок **пустой** (0 элементов) — публикация пропускается: остаётся последний валидный
+   снимок (в т.ч. восстановленный при старте). Это не даёт первому пустому пересчёту при старте
+   затереть восстановленный снимок и отдать пустоту в `GET /v1/trends`.
+2. `SaveSnapshot` в MongoDB.
+3. Только при успешном сохранении — `agg.LoadSnapshot(snap)` (атомарная подмена `topSnap`).
+
+Если запись в MongoDB упала — публикация **не** выполняется, остаётся предыдущий снимок (виджет
+продолжает показывать последний валидный топ). **Тяжёлая работа — копирование, скоринг,
+сортировка, фильтрация — вынесена из пути чтения в сборщик**, который выполняется редко
+относительно числа чтений. Мьютекс держится только на время копирования сумм.
+
+---
+
+## 15. Защита от накрутки
+
+Анти-абуз работает на этапе скоринга/сборки снимка; активны три механизма:
+
+1. **Кап вклада актора.** В `score` каждый актор вносит не более `ActorQueryLimit`
+   (`ACTOR_QUERY_LIMIT`, по умолчанию 5) обращений. Бот с 10 000 одинаковых запросов даёт тот же
+   вес, что обычный пользователь на капе. Счётчик `RawCount` сохраняет реальное число событий —
+   кап влияет только на ранжирующий `score`.
+2. **Фильтр аномалий.** Если `raw_count / unique_actors > AnomalyThreshold` (50.0), запрос
+   подавляется в снимке: много событий от слишком малого числа уникальных акторов — признак
+   накрутки.
+3. **Дедупликация.** Повторные `event_id` в пределах окна игнорируются — защита от двойного учёта
+   при at-least-once.
+
+`AntiAbuseVersion` фиксируется в снимке. На каждое подавление инкрементятся метрики
+(`AntiAbuseCapped`, `AntiAbuseSuppressed`).
+
+> Состояние реализации: в кодовой базе присутствует более тонкий sliding-window лимитер
+> (`internal/abuse`: per-actor rate + burst-guard). В текущей синхронной пайплайн-архитектуре он
+> **не подключён** (жил в `processor`, помеченном `//go:build ignore`, см. раздел 19). Активной
+> защитой являются три механизма выше — сознательный trade-off в пользу простоты и строгого
+> at-least-once.
+
+---
+
+## 16. Восстановление после рестарта
+
+Горячее хранилище — в RAM и теряется при рестарте. Восстановление опирается на два источника:
+
+1. **MongoDB-снимок (быстрая отдача).** На старте `GetLatestSnapshot("exact")` загружает последний
+   снимок в `topSnap`. Благодаря этому `GET /v1/trends` отдаёт осмысленный топ сразу, не дожидаясь
+   первой пересборки окна (которая займёт до `SNAPSHOT_INTERVAL`).
+2. **Kafka retention + replay (точная реконструкция).** Консьюмер читает с последнего
+   закоммиченного смещения; ретеншн топика покрывает окно, поэтому события окна перечитываются и
+   окно восстанавливается. At-least-once + дедуп по `event_id` гарантируют, что повторный проигрыш
+   не задвоит счётчики.
+
+**Ретеншн Kafka и снимки в MongoDB вместе обеспечивают восстановление**: снимок — для мгновенной
+доступности чтения, реплей из Kafka — для точного пересчёта живого окна. Дополнительно readiness
+не пускает трафик, пока не готовы зависимости (раздел 17).
+
+---
+
+## 17. Метрики
+
+Экспонируются на `/metrics` (Prometheus). Покрыты все границы подсистем
+(`internal/metrics`, ~28 метрик):
+
+| Подсистема     | Примеры метрик                                                              |
+|----------------|-----------------------------------------------------------------------------|
+| Consumer       | `raw_events_consumed`, `kafka_consumer_errors`, `raw_events_invalid`        |
+| Cold storage   | `raw_events_written_to_mongo`, `classified_events_written_to_mongo`, `mongo_write_errors` |
+| Classifier     | `classifier_processed`, `classifier_failed`, `classifier_latency_seconds`   |
+| Hot storage    | `hot_storage_events_added`, `hot_storage_queries`, `hot_storage_buckets`, `hot_storage_dedup_size`, `raw_events_deduplicated` |
+| Anti-abuse     | `anti_abuse_capped`, `anti_abuse_suppressed`                                 |
+| Snapshot       | `snapshot_generated`, `snapshot_persisted`, `snapshot_persist_errors`, `snapshot_rebuild_duration_seconds`, `snapshot_items`, `trend_snapshot_age_seconds` |
+| HTTP API       | `http_requests_total{method,route,status}`, `http_request_duration_seconds`, `trend_top_requests`, `trend_top_request_duration_seconds` |
+| Stop-list      | `stoplist_filtered_queries`                                                  |
+
+`trend_snapshot_age_seconds` регистрируется как `GaugeFunc` в `app.go` (нужна живая ссылка на
+агрегатор): показывает возраст текущего снимка, `-1` пока снимка нет — ключевой индикатор свежести.
+
+**Probes.** `/live` — всегда `200` (процесс жив). `/ready` проверяет компоненты: `mongo`,
+`postgres`, `stop_list_cache`, `snapshot` (построен ли первый), `consumer` (запущен ли цикл).
+Ответ — `{status, components}`.
+
+---
+
+## 18. Нагрузочное тестирование
+
+Локальное окружение поднимается через `deployments/docker-compose.yml`
+(Redpanda + MongoDB + PostgreSQL + Prometheus + сервис).
+
+**Генерация входного потока.** `scripts/produce_events.go` публикует синтетические события в топик:
+
+```
+make produce        # 1000 событий/с, 200 уникальных пользователей
+```
+
+**Нагрузка на чтение** (`Makefile`):
+
+```
+make load-test          # hey:    -n 200000 -c 300  GET /v1/trends?limit=10
+make load-test-vegeta   # vegeta: -rate=10000/s -duration=30s
+```
+
+**Микробенчмарки** (`make bench`, `-benchtime=5s`) подтверждают характеристики горячего пути:
+чтение снимка — субнаносекунды и ноль аллокаций; запись в окно — единицы микросекунд; пересборка
+снимка на 1000 ключей — порядка миллисекунды. Поскольку пересборка происходит раз в
+`SNAPSHOT_INTERVAL`, а чтения — постоянно, стоимость сортировки полностью вынесена из пути запроса.
+
+---
+
+## 19. Trade-offs
+
+- **Синхронная пайплайн-обработка вместо асинхронных каналов.** Был вариант `processor` с каналами
+  и worker-pool, но он помечен `//go:build ignore`: его drop-on-full при переполнении канала
+  нарушает at-least-once. Выбрана синхронная обработка с ручным коммитом — строгая доставка ценой
+  меньшего внутреннего параллелизма на партицию (масштабирование — числом партиций и инстансов).
+- **Снимок vs живой запрос.** API отдаёт предвычисленный снимок, а не считает на лету. Цена —
+  задержка свежести до `SNAPSHOT_INTERVAL`; выигрыш — субнаносекундное чтение и нулевая нагрузка
+  на БД. Для виджета «Сейчас ищут» секундная свежесть приемлема.
+- **`score = Σ min(actorCount, cap)` вместо взвешенного скоринга.** Простая, предсказуемая,
+  устойчивая к накрутке формула. `Score` пока равен капнутой сумме; поле оставлено под будущий
+  decay/recency-boost без изменения контракта.
+- **Стоп-лист на этапе снимка, а не на ингесте.** Запросы продолжают считаться, фильтр применяется
+  при сборке. Плюс — мгновенное применение и снятие правил к историческому окну без пере-ингеста;
+  минус — стоп-листнутые запросы занимают память в окне.
+- **Окно целиком в RAM одного инстанса.** Простота и скорость ценой того, что инстанс держит всё
+  окно; восстановление — через снимок + replay (раздел 16).
+- **Лемматизатор-заглушка.** `match=exact` закрывает требование; lemma-режим спроектирован
+  (поля/интерфейс), но не реализован — чтобы не тащить морфологию в MVP.
+
+---
+
+## 20. Возможные улучшения
+
+- **Реальная лемматизация** и включение `match=lemma`: группировка семантически эквивалентных
+  запросов (`LemmaKey` уже прокидывается в модель).
+- **Подключение sliding-window лимитера** (`internal/abuse`) как дополнительного слоя анти-абуза
+  с записью подавлений в `suppressed_queries`.
+- **Шардирование окна / распределённый агрегатор** (например, consistent hashing по `exact_key`),
+  чтобы снять ограничение «всё окно на одном инстансе».
+- **Decay/recency-weighted score**: экспоненциальное затухание старых бакетов внутри окна для более
+  «живого» топа.
+- **Адаптивные пороги анти-абуза** вместо фиксированных `actorCap`/`AnomalyThreshold` (например,
+  по историческому профилю запроса).
+- **Промышленные миграции** (goose/migrate) вместо `CREATE TABLE IF NOT EXISTS` на старте.
+- **SLO/алерты** на базе `trend_snapshot_age_seconds`, лага консьюмера и `snapshot_persist_errors`.
+- **Партиционирование/TTL холодных коллекций** MongoDB для контроля объёма логов.

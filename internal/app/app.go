@@ -82,7 +82,7 @@ func (a *App) Run(ctx context.Context) error {
 	// Горячее хранилище
 	// _-------------------
 
-	agg := aggregator.NewAggregator(a.cfg.ActorQueryLimit)
+	agg := aggregator.NewAggregatorWithWindow(a.cfg.ActorQueryLimit, a.cfg.WindowSeconds)
 
 	// Восстанавливаем последний снимок при перезапуске, чтобы GET /v1/trends
 	// не возвращал пустой список до первого пересчёта (занимает SNAPSHOT_INTERVAL).
@@ -275,6 +275,14 @@ func (a *App) buildAndPublishSnapshot(
 	snap := agg.BuildSnapshot(t0, cfg)
 
 	metrics.SnapshotGenerated.Inc()
+
+	// Пустой снимок не публикуем: иначе первый (ещё пустой) пересчёт при старте
+	// затрёт снимок, восстановленный из холодного хранилища, и GET /v1/trends
+	// будет отдавать пустоту, пока окно не наполнится. Сохраняем предыдущий.
+	if len(snap.Items) == 0 {
+		a.logger.Debug("пустой снимок — пропускаем публикацию, сохраняем предыдущий")
+		return
+	}
 
 	if err := repo.SaveSnapshot(ctx, snap); err != nil {
 		a.logger.Warn("snapshot persist failed — keeping previous snapshot", zap.Error(err))

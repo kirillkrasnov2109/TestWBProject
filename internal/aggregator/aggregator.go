@@ -11,8 +11,9 @@ import (
 	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
-// 300 однсекундных бакетов = скользящее окно 5 минут с точностью до 1 секунды.
-const bucketCount = 300
+// Окно по умолчанию — 5 минут (300 секундных бакетов).
+// Реальный размер кольца задаётся при создании из WINDOW_SECONDS.
+const defaultWindowSeconds = 300
 
 // BuildConfig — параметры сборки снимка.
 type BuildConfig struct {
@@ -36,7 +37,8 @@ type BuildConfig struct {
 type Aggregator struct {
 	mu sync.Mutex
 
-	buckets [bucketCount]*bucket
+	// buckets — кольцо из одного бакета на секунду; len(buckets) = длина окна в секундах.
+	buckets []*bucket
 	head    int
 	headTS  time.Time
 
@@ -49,11 +51,23 @@ type Aggregator struct {
 	topSnap atomic.Pointer[model.TrendSnapshot]
 }
 
+// NewAggregator создаёт агрегатор с окном по умолчанию (5 минут).
 func NewAggregator(actorCap int) *Aggregator {
+	return NewAggregatorWithWindow(actorCap, defaultWindowSeconds)
+}
+
+// NewAggregatorWithWindow создаёт агрегатор со скользящим окном длиной
+// windowSeconds секунд (по одному бакету на секунду). Так размер кольца
+// согласован с WINDOW_SECONDS и метаданными снимка.
+func NewAggregatorWithWindow(actorCap, windowSeconds int) *Aggregator {
 	if actorCap <= 0 {
 		actorCap = 3
 	}
+	if windowSeconds <= 0 {
+		windowSeconds = defaultWindowSeconds
+	}
 	a := &Aggregator{
+		buckets:      make([]*bucket, windowSeconds),
 		rawTotals:    make(map[string]int64, 1024),
 		actorContrib: make(map[string]map[string]int64, 512),
 		dedupSet:     make(map[string]struct{}, 4096),
@@ -268,7 +282,7 @@ func (a *Aggregator) advance(ts time.Time) {
 		return
 	}
 	steps := int(ts.Sub(a.headTS) / time.Second)
-	if steps >= bucketCount {
+	if steps >= len(a.buckets) {
 		for _, b := range a.buckets {
 			b.reset()
 		}
@@ -279,7 +293,7 @@ func (a *Aggregator) advance(ts time.Time) {
 		return
 	}
 	for i := 0; i < steps; i++ {
-		a.head = (a.head + 1) % bucketCount
+		a.head = (a.head + 1) % len(a.buckets)
 		a.evict(a.buckets[a.head])
 		a.buckets[a.head].reset()
 	}
