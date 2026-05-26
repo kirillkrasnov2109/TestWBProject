@@ -4,8 +4,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
-	"github.com/kirillkrasnov2109/TrendService/internal/normalize"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/normalize"
 )
 
 // Version is embedded in every SearchEventClassified.ClassifierVersion.

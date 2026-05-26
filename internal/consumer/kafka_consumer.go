@@ -10,7 +10,7 @@ import (
 	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/metrics"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/metrics"
 )
 
 // _-------------------

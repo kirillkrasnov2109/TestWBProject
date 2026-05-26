@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/metrics"
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/metrics"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // Service coordinates the in-memory Matcher (hot path) with the persistent

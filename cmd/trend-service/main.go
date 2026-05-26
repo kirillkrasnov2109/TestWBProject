@@ -8,8 +8,8 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/app"
-	"github.com/kirillkrasnov2109/TrendService/internal/config"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/app"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/config"
 )
 
 func main() {

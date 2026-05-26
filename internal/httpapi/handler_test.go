@@ -14,8 +14,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/aggregator"
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/aggregator"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // ── mock implementations ──────────────────────────────────────────────────────

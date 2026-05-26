@@ -14,11 +14,11 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/abuse"
-	"github.com/kirillkrasnov2109/TrendService/internal/aggregator"
-	"github.com/kirillkrasnov2109/TrendService/internal/classify"
-	"github.com/kirillkrasnov2109/TrendService/internal/metrics"
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/abuse"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/aggregator"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/classify"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/metrics"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // Interfaces are defined here to keep the processor package free of the

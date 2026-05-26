@@ -13,15 +13,15 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.uber.org/zap"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/aggregator"
-	"github.com/kirillkrasnov2109/TrendService/internal/classify"
-	"github.com/kirillkrasnov2109/TrendService/internal/config"
-	"github.com/kirillkrasnov2109/TrendService/internal/consumer"
-	"github.com/kirillkrasnov2109/TrendService/internal/httpapi"
-	"github.com/kirillkrasnov2109/TrendService/internal/metrics"
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
-	"github.com/kirillkrasnov2109/TrendService/internal/stoplist"
-	"github.com/kirillkrasnov2109/TrendService/internal/storage"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/aggregator"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/classify"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/config"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/consumer"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/httpapi"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/metrics"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/stoplist"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/storage"
 )
 
 // App — корень композиции.

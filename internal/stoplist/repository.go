@@ -3,7 +3,7 @@ package stoplist
 import (
 	"context"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // Repository is the PostgreSQL persistence contract for the stop-list.

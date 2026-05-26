@@ -3,8 +3,8 @@ package httpapi
 import (
 	"net/http"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/aggregator"
-	"github.com/kirillkrasnov2109/TrendService/internal/normalize"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/aggregator"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/normalize"
 )
 
 // queryStatsProvider — интерфейс запроса живой статистики из агрегатора.

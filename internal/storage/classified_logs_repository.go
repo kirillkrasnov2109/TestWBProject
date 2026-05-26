@@ -5,7 +5,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/mongo"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // ClassifiedLogsRepository writes SearchEventClassified documents to the

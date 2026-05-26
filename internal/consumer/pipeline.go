@@ -9,9 +9,9 @@ import (
 	kafka "github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/classify"
-	"github.com/kirillkrasnov2109/TrendService/internal/metrics"
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/classify"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/metrics"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // ErrSkipMessage — постоянно невалидное сообщение: нужно скипнуть (commit) без повтора.

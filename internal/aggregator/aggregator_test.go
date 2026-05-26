@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // ── helpers ───────────────────────────────────────────────────────────────────

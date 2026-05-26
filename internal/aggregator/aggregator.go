@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/metrics"
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/metrics"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // 300 однсекундных бакетов = скользящее окно 5 минут с точностью до 1 секунды.

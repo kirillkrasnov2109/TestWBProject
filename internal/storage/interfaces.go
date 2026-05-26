@@ -3,7 +3,7 @@ package storage
 import (
 	"context"
 
-	"github.com/kirillkrasnov2109/TrendService/internal/model"
+	"github.com/kirillkrasnov2109/TestWBProject/internal/model"
 )
 
 // RawLogsStore is the write-side contract for the raw_search_logs collection.

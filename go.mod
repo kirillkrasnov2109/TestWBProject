@@ -1,4 +1,4 @@
-module github.com/kirillkrasnov2109/TrendService
+module github.com/kirillkrasnov2109/TestWBProject
 
 go 1.22.0
 
