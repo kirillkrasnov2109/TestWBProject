@@ -1,3 +1,11 @@
+//go:build ignore
+
+// Этот пакет не используется в production. Обработка событий выполняется
+// синхронно в consumer.Pipeline, которая коммитит offset только после
+// успешной записи в MongoDB и добавления в агрегатор (at-least-once).
+// Асинхронная архитектура Processor с каналами намеренно исключена:
+// drop-on-full при полном канале нарушает at-least-once доставку.
+
 package processor
 
 import (

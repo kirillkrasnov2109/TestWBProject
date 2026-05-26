@@ -84,6 +84,18 @@ func (a *App) Run(ctx context.Context) error {
 
 	agg := aggregator.NewAggregator(a.cfg.ActorQueryLimit)
 
+	// Восстанавливаем последний снимок при перезапуске, чтобы GET /v1/trends
+	// не возвращал пустой список до первого пересчёта (занимает SNAPSHOT_INTERVAL).
+	if prev, loadErr := snapshotsRepo.GetLatestSnapshot(ctx, "exact"); loadErr != nil {
+		a.logger.Warn("не удалось загрузить предыдущий снимок из MongoDB", zap.Error(loadErr))
+	} else if prev != nil {
+		agg.LoadSnapshot(*prev)
+		a.logger.Info("восстановлен снимок из холодного хранилища",
+			zap.String("id", prev.SnapshotID),
+			zap.Int("items", len(prev.Items)),
+		)
+	}
+
 	// trend_snapshot_age_seconds регистрируется здесь как GaugeFunc, а не в metrics.go,
 	// поскольку требует живой ссылки на агрегатор.
 	promauto.With(prometheus.DefaultRegisterer).NewGaugeFunc(prometheus.GaugeOpts{
@@ -215,6 +227,7 @@ func (a *App) Run(ctx context.Context) error {
 
 type snapshotSaver interface {
 	SaveSnapshot(ctx context.Context, snap model.TrendSnapshot) error
+	GetLatestSnapshot(ctx context.Context, matchMode string) (*model.TrendSnapshot, error)
 }
 
 func (a *App) runSnapshotBuilder(

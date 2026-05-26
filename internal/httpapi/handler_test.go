@@ -170,6 +170,30 @@ func TestGetTrends_MatchExplicit(t *testing.T) {
 	}
 }
 
+func TestGetTrends_LimitZero_BadRequest(t *testing.T) {
+	h := NewTrendsHandler(&mockSnapProvider{snap: sampleSnapshot()}, 100)
+	rec := get(t, h.GetTrends, "/v1/trends?limit=0")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("limit=0: status = %d, want 400", rec.Code)
+	}
+}
+
+func TestGetTrends_LimitNegative_BadRequest(t *testing.T) {
+	h := NewTrendsHandler(&mockSnapProvider{snap: sampleSnapshot()}, 100)
+	rec := get(t, h.GetTrends, "/v1/trends?limit=-5")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("limit=-5: status = %d, want 400", rec.Code)
+	}
+}
+
+func TestGetTrends_LimitNonInteger_BadRequest(t *testing.T) {
+	h := NewTrendsHandler(&mockSnapProvider{snap: sampleSnapshot()}, 100)
+	rec := get(t, h.GetTrends, "/v1/trends?limit=abc")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("limit=abc: status = %d, want 400", rec.Code)
+	}
+}
+
 func TestGetTrends_MatchUnsupported(t *testing.T) {
 	h := NewTrendsHandler(&mockSnapProvider{snap: sampleSnapshot()}, 100)
 	rec := get(t, h.GetTrends, "/v1/trends?match=lemma")

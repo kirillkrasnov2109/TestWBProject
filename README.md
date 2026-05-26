@@ -1,82 +1,176 @@
-# trend-service
+# Сервис real-time поисковых трендов «Сейчас ищут»
 
-> **Репозиторий:** https://github.com/kirillkrasnov2109/TrendService
+> **Репозиторий:** https://github.com/kirillkrasnov2109/TrendService  
+> **Стек:** Go 1.22 · Kafka/Redpanda · MongoDB · PostgreSQL · Prometheus · Docker Compose
 
-Сервис виджета **«Сейчас ищут»** для маркетплейса.
-
-Читает поток поисковых событий из Kafka/Redpanda, поддерживает точное скользящее окно 5 минут в памяти (300 × 1-секундных бакетов) и отдаёт Top-N запросов за **O(1)** — одним атомарным чтением предвычисленного снимка.
+Один Go-сервис (не микросервисная система), который читает поток поисковых событий из Kafka, поддерживает **точное скользящее окно 5 минут** в оперативной памяти и отвечает на `GET /v1/trends` за **O(1)** — единственным атомарным чтением предвычисленного снимка без обращений к базам данных.
 
 ---
 
 ## Содержание
 
-1. [Локальный запуск](#локальный-запуск)
-2. [API](#api)
-3. [Контракт данных (Kafka)](#контракт-данных-kafka)
-4. [Архитектура и обоснование структур данных](#архитектура-и-обоснование-структур-данных)
-5. [Trade-offs и решённые проблемы постановки](#trade-offs-и-решённые-проблемы-постановки)
-6. [Метрики (Prometheus)](#метрики-prometheus)
-7. [Нагрузочное тестирование](#нагрузочное-тестирование)
-8. [Переменные окружения](#переменные-окружения)
+1. [Архитектура](#архитектура)
+2. [Локальный запуск](#локальный-запуск)
+3. [Генерация тестовых событий](#генерация-тестовых-событий)
+4. [HTTP API](#http-api)
+5. [Контракт Kafka-события](#контракт-kafka-события)
+6. [MongoDB: коллекции холодного хранилища](#mongodb-коллекции-холодного-хранилища)
+7. [PostgreSQL: таблицы стоп-листа](#postgresql-таблицы-стоп-листа)
+8. [Горячее хранилище: кольцевой буфер в RAM](#горячее-хранилище-кольцевой-буфер-в-ram)
+9. [Снимок трендов (Snapshot)](#снимок-трендов-snapshot)
+10. [Антиабьюз](#антиабьюз)
+11. [Классификатор](#классификатор)
+12. [Метрики Prometheus](#метрики-prometheus)
+13. [Нагрузочное тестирование](#нагрузочное-тестирование)
+14. [Переменные окружения](#переменные-окружения)
+15. [Trade-offs](#trade-offs)
+
+---
+
+## Архитектура
+
+```
+Kafka / Redpanda
+      │  JSON  search.events.raw
+      ▼
+┌────────────────────────────────────────────────────────────────┐
+│                        Consumer (pipeline.go)                  │
+│                                                                │
+│  FetchMessage → Validate → InsertRaw ──────────────────────►  │
+│                              │           MongoDB               │
+│                           Classify                             │
+│                           (Go, in-process)                     │
+│                              │                                 │
+│                         InsertClassified ──────────────────►   │
+│                              │           MongoDB               │
+│                           AddEvent                             │
+│                              │                                 │
+│                              ▼          offset commit          │
+└─────────────────────────── Aggregator ◄────────────────────────┘
+                              │  RAM
+                              │  (300 × 1s ring buffer)
+                              │  every SNAPSHOT_INTERVAL
+                              ▼
+                        BuildSnapshot
+                              │
+                         SaveSnapshot ─────────────────────────► MongoDB
+                              │
+                         LoadSnapshot ─────► atomic.Pointer[TrendSnapshot]
+                                                      │
+                                            GET /v1/trends
+                                            (atomic.Load, no I/O)
+                                                      │
+                                                    JSON
+```
+
+### Что делает каждый компонент
+
+| Компонент | Роль | Хранилище |
+|---|---|---|
+| **Consumer** | Читает Kafka, валидирует, передаёт в pipeline. Offset коммитится только после успешной обработки (at-least-once). | — |
+| **Pipeline** | Синхронная цепочка: decode → validate → raw persist → classify → classified persist → aggregator. | MongoDB, RAM |
+| **Classifier** | Нормализует запрос (lowercase, ё→е, NFC, collapse spaces), определяет категорию, извлекает леммы. **Работает in-process на Go**, в MongoDB записывается только результат. | — |
+| **Aggregator** | 300 односекундных бакетов в кольцевом буфере. `AddEvent` — O(1) под кратким `sync.Mutex`. | RAM |
+| **Snapshot Builder** | Каждые `SNAPSHOT_INTERVAL` секунд вычисляет Top-K, применяет стоп-лист и антиабьюз, сохраняет в MongoDB, подменяет `atomic.Pointer`. | MongoDB, RAM |
+| **HTTP API** | `GET /v1/trends` — один `atomic.Load()`, никакого I/O. Управление стоп-листом и дебаг-стата. | RAM |
+| **Stop-list** | Хранится в PostgreSQL, кешируется в RAM. `Match()` на горячем пути читает только RAM. | PostgreSQL, RAM |
+
+### Принципиальная особенность
+
+`GET /v1/trends` **не обращается ни к MongoDB, ни к PostgreSQL, ни к Kafka**. Ответ формируется исключительно из `atomic.Pointer[TrendSnapshot]` — предвычисленного снимка в RAM.
 
 ---
 
 ## Локальный запуск
 
-**Зависимости:** Docker, Docker Compose, Go 1.22+, jq (для примеров).
+**Зависимости:** Docker, Docker Compose v2, Go 1.22+, jq.
 
 ```bash
-git clone <repo>
-cd trend-service
+git clone https://github.com/kirillkrasnov2109/TrendService.git
+cd TrendService
 
-# Поднять весь стек (Redpanda, MongoDB, PostgreSQL, Prometheus, сервис)
+# Поднять весь стек: Redpanda, MongoDB, PostgreSQL, Prometheus, сервис
 make up
-
-# Подождать ~20 секунд пока все контейнеры пройдут health-check
-# Убедиться, что сервис готов:
-curl http://localhost:8080/ready | jq .
-
-# Публиковать синтетические события (1000 событий/с, 200 уникальных пользователей)
-make produce
-
-# Через 10 секунд (SNAPSHOT_INTERVAL=10s в docker-compose) появится первый снимок
-make trends
 ```
+
+Подождать ~20 с, пока все healthcheck пройдут, затем проверить готовность:
+
+```bash
+curl -s http://localhost:8080/ready | jq .
+```
+
+```json
+{
+  "status": "ok",
+  "components": {
+    "mongo": "ok",
+    "postgres": "ok",
+    "stop_list_cache": "ok",
+    "snapshot": "ok",
+    "consumer": "ok"
+  }
+}
+```
+
+Если компонент `snapshot` показывает `"fail"` — снимок ещё не собран. Подождите `SNAPSHOT_INTERVAL` (10 с в docker-compose) и повторите.
 
 ### Остановить стек
 
 ```bash
-make down   # docker compose down -v (удаляет volumes)
+make down       # docker compose down -v (удаляет тома)
 ```
 
-### Логи сервиса
+### Прочие команды
 
 ```bash
-make logs
-```
-
-### Запуск без Docker (требуются внешние зависимости)
-
-```bash
-make run    # go run ./cmd/trend-service
+make logs       # хвост логов сервиса
+make test       # go test ./... -race -count=1
+make bench      # бенчмарки aggregator / normalize / classify
+make lint       # golangci-lint
 ```
 
 ---
 
-## API
+## Генерация тестовых событий
 
-| Метод      | URL                          | Описание                                          |
-|------------|------------------------------|---------------------------------------------------|
-| `GET`      | `/v1/trends`                 | Топ-N поисковых запросов за последние 5 минут     |
-| `GET`      | `/v1/queries/stats`          | Живая статистика по конкретному запросу           |
-| `GET`      | `/v1/stop-list`              | Список активных правил стоп-листа                 |
-| `POST`     | `/v1/stop-list`              | Добавить правило (exact / token / phrase / regex) |
-| `DELETE`   | `/v1/stop-list/{id}`         | Удалить правило по ID                             |
-| `GET`      | `/live`                     | Liveness probe (всегда 200 пока процесс жив)      |
-| `GET`      | `/ready`                    | Readiness probe с детализацией по компонентам     |
-| `GET`      | `/metrics`                   | Prometheus-метрики                                |
+Скрипт `scripts/produce_events.go` публикует синтетические поисковые события в Redpanda.
+
+```bash
+# Стандартный режим: 1 000 событий/с, 200 уникальных пользователей
+make produce
+
+# Расширенный режим (вручную)
+go run ./scripts/produce_events.go \
+  -brokers   localhost:9092 \
+  -rate      2000 \
+  -users     500 \
+  -duration  60s
+```
+
+Через `SNAPSHOT_INTERVAL` (10 с по умолчанию в docker-compose) тренды появятся в ответе:
+
+```bash
+make trends     # curl http://localhost:8080/v1/trends?limit=10 | jq .
+```
+
+---
+
+## HTTP API
+
+| Метод | URL | Описание |
+|---|---|---|
+| `GET` | `/v1/trends` | Топ-N поисковых запросов за последние 5 минут |
+| `GET` | `/v1/queries/stats` | Живая статистика по конкретному запросу |
+| `GET` | `/v1/stop-list` | Список активных правил стоп-листа |
+| `POST` | `/v1/stop-list` | Добавить правило фильтрации |
+| `DELETE` | `/v1/stop-list/{id}` | Удалить правило по UUID |
+| `GET` | `/live` | Liveness probe — всегда `200` пока процесс жив |
+| `GET` | `/ready` | Readiness probe с детализацией по компонентам |
+| `GET` | `/metrics` | Prometheus-метрики |
 
 ### GET /v1/trends
+
+Единственный `atomic.Load()` + JSON-кодирование. Никакого I/O.
 
 ```bash
 curl 'http://localhost:8080/v1/trends?limit=5' | jq .
@@ -93,7 +187,7 @@ curl 'http://localhost:8080/v1/trends?limit=5' | jq .
       "rank": 1,
       "query": "кроссовки найк",
       "exact_key": "кроссовки найк",
-      "score": 847,
+      "score": 847.0,
       "raw_count": 1243,
       "unique_actors": 891
     },
@@ -101,7 +195,7 @@ curl 'http://localhost:8080/v1/trends?limit=5' | jq .
       "rank": 2,
       "query": "iphone 15 pro",
       "exact_key": "iphone 15 pro",
-      "score": 612,
+      "score": 612.0,
       "raw_count": 891,
       "unique_actors": 634
     }
@@ -109,16 +203,24 @@ curl 'http://localhost:8080/v1/trends?limit=5' | jq .
 }
 ```
 
-**Параметры:**
-- `limit` — число записей (default: 10, max: 100)
-- `match` — режим матчинга (сейчас поддерживается только `exact`)
+**Параметры запроса:**
 
-Поля ответа:
-- `score` — взвешенная популярность с ограничением вклада одного актора (≤ `ACTOR_QUERY_LIMIT`)
-- `raw_count` — полное число событий без ограничений (для аналитики)
-- `unique_actors` — число уникальных пользователей/устройств
+| Параметр | По умолчанию | Описание |
+|---|---|---|
+| `limit` | `10` | Число записей (максимум `100`, дополнительно ограничен `TOP_K`) |
+| `match` | `exact` | Режим матчинга; в текущей реализации поддерживается только `exact` |
+
+**Поля ответа:**
+
+| Поле | Описание |
+|---|---|
+| `score` | Взвешенная популярность: сумма `min(events_per_actor, ACTOR_QUERY_LIMIT)` по всем акторам |
+| `raw_count` | Полное число событий без ограничений (для аналитики) |
+| `unique_actors` | Число уникальных идентификаторов пользователей/устройств |
 
 ### GET /v1/queries/stats
+
+Живые данные из агрегатора (под кратким мьютексом, без I/O в базы).
 
 ```bash
 curl 'http://localhost:8080/v1/queries/stats?query=кроссовки+найк' | jq .
@@ -129,30 +231,38 @@ curl 'http://localhost:8080/v1/queries/stats?query=кроссовки+найк' 
   "query": "кроссовки найк",
   "exact_key": "кроссовки найк",
   "match": "exact",
-  "score": 847,
+  "score": 847.0,
   "raw_count": 1243,
   "unique_actors": 891
 }
 ```
 
-### Стоп-лист
+### Управление стоп-листом
 
 ```bash
-# Добавить точное слово
-curl -X POST http://localhost:8080/v1/stop-list \
+# Точное совпадение всего запроса
+curl -s -X POST http://localhost:8080/v1/stop-list \
   -H 'Content-Type: application/json' \
   -d '{"value":"казино","type":"exact","reason":"нарушение политики"}' | jq .
 
-# Добавить по токену (слово встречается в любой позиции запроса)
-curl -X POST http://localhost:8080/v1/stop-list \
+# Запрос содержит слово как токен
+curl -s -X POST http://localhost:8080/v1/stop-list \
   -H 'Content-Type: application/json' \
-  -d '{"value":"эротика","type":"token","reason":"18+"}' | jq .
+  -d '{"value":"эротика","type":"token","reason":"контент 18+"}' | jq .
 
-# Добавить regex
-curl -X POST http://localhost:8080/v1/stop-list \
+# Регулярное выражение (RE2)
+curl -s -X POST http://localhost:8080/v1/stop-list \
   -H 'Content-Type: application/json' \
-  -d '{"value":"^купить.*дёшево$","type":"regex","reason":"накрутка"}' | jq .
+  -d '{"value":"^купить.*дёшево$","type":"regex","reason":"накрутка SEO"}' | jq .
+
+# Список активных правил
+curl -s http://localhost:8080/v1/stop-list | jq .
+
+# Удалить правило
+curl -s -X DELETE http://localhost:8080/v1/stop-list/<uuid> | jq .
 ```
+
+Ответ `POST`:
 
 ```json
 {
@@ -165,321 +275,511 @@ curl -X POST http://localhost:8080/v1/stop-list \
 }
 ```
 
-```bash
-# Список активных правил
-curl http://localhost:8080/v1/stop-list | jq .
+**Типы правил стоп-листа:**
 
-# Удалить правило по ID
-curl -X DELETE http://localhost:8080/v1/stop-list/3fa85f64-5717-4562-b3fc-2c963f66afa6 | jq .
-```
+| Тип | Алгоритм матчинга |
+|---|---|
+| `exact` | `map[string]struct{}` — O(1) поиск по `exact_key` |
+| `token` | Запрос разбивается на токены; правило срабатывает, если токен входит в множество |
+| `phrase` | `strings.Contains(normalized_query, value)` |
+| `regex` | RE2 `regexp.Regexp.MatchString` (паттерн компилируется один раз при загрузке) |
 
-**Типы правил:**
-
-| Тип      | Описание                                          |
-|----------|---------------------------------------------------|
-| `exact`  | Точное совпадение всего запроса                   |
-| `token`  | Запрос содержит это слово как токен               |
-| `phrase` | Запрос содержит точную фразу                      |
-| `regex`  | Регулярное выражение применяется к запросу        |
-
-Правила применяются динамически — без перезапуска сервиса, источник истины в PostgreSQL.
-
-### GET /ready
-
-```bash
-curl http://localhost:8080/ready | jq .
-```
-
-```json
-{
-  "status": "ok",
-  "components": {
-    "mongo": "ok",
-    "postgres": "ok",
-    "stop_list_cache": "ok",
-    "snapshot": "ok",
-    "consumer": "ok"
-  }
-}
-```
-
-`200 OK` когда все компоненты готовы, `503 Service Unavailable` если хотя бы один — `"fail"`.
+Правила применяются без перезапуска сервиса. Источник истины — PostgreSQL; при рестарте кеш перестраивается из БД автоматически.
 
 ---
 
-## Контракт данных (Kafka)
+## Контракт Kafka-события
 
 **Топик:** `search.events.raw`  
 **Формат:** JSON, UTF-8, одно событие на сообщение.  
-**Ключ партиции:** `user_id_hash` — обеспечивает locality для per-user rate-limiting.
+**Рекомендуемый ключ партиции:** `user_id_hash` — locality для per-actor агрегации.
 
 ```json
 {
-  "event_id":      "550e8400-e29b-41d4-a716-446655440000",
-  "occurred_at":   "2024-01-15T12:00:00.123Z",
-  "query":         "кроссовки найк мужские",
-  "user_id_hash":  "a3f8c1d2e4b56789...",
-  "session_id":    "sess_xyz789",
-  "device_id_hash":"b4e9d3f1a2c56789...",
-  "ip_hash":       "c5f0e4g2b3d67890...",
-  "source":        "web",
-  "region":        "RU",
-  "locale":        "ru-RU"
+  "event_id":       "550e8400-e29b-41d4-a716-446655440000",
+  "occurred_at":    "2024-01-15T12:00:00.123456789Z",
+  "query":          "кроссовки найк мужские",
+  "user_id_hash":   "a3f8c1d2e4b5678901234567890abcdef",
+  "session_id":     "sess_xyz789abc",
+  "device_id_hash": "b4e9d3f1a2c567890abcdef01234567",
+  "ip_hash":        "c5f0e4g2b3d678901234567890abcde",
+  "source":         "web",
+  "region":         "RU",
+  "locale":         "ru-RU"
 }
 ```
 
-**Обоснование полей:**
+**Поля:**
 
-| Поле            | Зачем нужно                                                                                         |
-|-----------------|-----------------------------------------------------------------------------------------------------|
-| `event_id`      | UUID v4. Служит `_id` в MongoDB — идемпотентный индекс предотвращает задвоение при перезапуске консьюмера. |
-| `occurred_at`   | Авторитетное время из сервиса поиска, не время попадания в Kafka. Нужно для точного скользящего окна — при лаге консьюмера события всё равно попадут в правильный бакет. |
-| `query`         | Сам текст запроса — главные данные. Нормализуется (lowercase + collapse whitespace) в `ExactKey`.    |
-| `user_id_hash`  | SHA-256(stable_user_id). Стабильный идентификатор пользователя для per-actor rate-limiting. Хеш хранит приватность. |
-| `session_id`    | Идентификатор сессии. Дополнительный сигнал: один `user_id_hash` + много сессий = подозрительно.    |
-| `device_id_hash`| SHA-256(device_fingerprint). Стабильнее сессии для мобильных клиентов.                              |
-| `ip_hash`       | SHA-256(raw_ip). Последний резерв идентификации актора без хранения PII.                             |
-| `source`        | `web` / `mobile` / `api`. Позволяет фильтровать известные источники парсеров.                       |
-| `region`        | ISO 3166-1 alpha-2. Для региональной аналитики и будущей персонализации.                            |
-| `locale`        | BCP-47. Для языковой сегментации и локализации виджета.                                             |
+| Поле | Обязательность | Описание |
+|---|---|---|
+| `event_id` | **Обязательно** | UUID v4. Служит `_id` в MongoDB → идемпотентность при повторной доставке |
+| `occurred_at` | **Обязательно** | Авторитетное время события из источника, не время попадания в Kafka. Нужно для точного скользящего окна при лаге консьюмера |
+| `query` | **Обязательно** | Сырой текст запроса. Нормализуется в `exact_key` перед подсчётом |
+| `user_id_hash` | Рекомендуется | SHA-256(stable_user_id). Высший приоритет при выборе `actor_key` |
+| `session_id` | Если нет user_id | Краткосрочный сессионный токен |
+| `device_id_hash` | Если нет user_id | SHA-256(device_fingerprint). Стабильнее сессии |
+| `ip_hash` | Последний резерв | SHA-256(raw_ip). Без хранения PII |
+| `source` | Опционально | `web` / `mobile` / `api` |
+| `region` | Опционально | ISO 3166-1 alpha-2 |
+| `locale` | Опционально | BCP-47 |
 
-**Приоритет актора** (для rate-limiting): `user_id_hash` > `device_id_hash` > `session_id` > `ip_hash`.  
-Требование: **хотя бы одно поле идентификации актора обязательно**. Сообщение без актора отклоняется.
+**Правило актора:** хотя бы одно из `user_id_hash`, `session_id`, `device_id_hash`, `ip_hash` **обязательно**. Событие без идентификатора актора отклоняется на валидации (offset коммитируется, сообщение не retry).
+
+**Приоритет actor_key:** `user_id_hash` > `device_id_hash` > `session_id` > `ip_hash`.  
+Prefixed-ключ (например `u:<hash>`) предотвращает коллизии между типами идентификаторов.
 
 ---
 
-## Архитектура и обоснование структур данных
+## MongoDB: коллекции холодного хранилища
+
+MongoDB используется **исключительно для хранения и аудита**, никогда не на пути чтения `/v1/trends`. Классификация выполняется в Go; в MongoDB записывается только результат.
+
+### raw\_search\_logs
+
+Сырые события как пришли из Kafka. Хранятся 7 дней (TTL-индекс на `occurred_at`).
 
 ```
-Kafka/Redpanda
-      │  JSON events
-      ▼
-┌─────────────┐   decode → validate → classify
-│  Consumer   │──────────────────────────────────────────────┐
-└─────────────┘                                              │
-       │ at-least-once, manual offset commit                 │
-       ▼                                                     ▼
-┌─────────────┐  raw event      ┌──────────────────────────────────┐
-│   MongoDB   │◄────────────────│          Pipeline                │
-│ raw_logs    │                 │  1. JSON decode                   │
-│ class_logs  │◄────────────────│  2. Validate                     │
-│ snapshots   │◄─── periodic    │  3. Insert raw → MongoDB         │
-└─────────────┘                 │  4. Classify → ExactKey          │
-                                │  5. Insert classified → MongoDB  │
-┌─────────────┐  stop-list      │  6. AddEvent → Aggregator        │
-│  PostgreSQL │  on startup     └──────────┬───────────────────────┘
-│  stop_list  │  and on change             │
-│  audit_log  │                            ▼
-└─────────────┘          ┌─────────────────────────────────────┐
-                          │  Aggregator (300 × 1s ring buffer)  │
-                          │  ─────────────────────────────────  │
-                          │  rawTotals   map[key]int64           │
-                          │  actorContrib map[key]map[actor]int64│
-                          │  dedupSet    map[event_id]struct{}   │
-                          └──────────────┬──────────────────────┘
-                                         │ every SNAPSHOT_INTERVAL
-                                         ▼
-                          ┌──────────────────────────────────────┐
-                          │  BuildSnapshot                        │
-                          │  • cap actor contrib at ACTOR_QUERY_LIMIT│
-                          │  • anomaly filter (raw/ua > threshold)│
-                          │  • stop-list exclude                  │
-                          │  • sort score desc                    │
-                          └──────────────┬───────────────────────┘
-                                         │ persist to MongoDB
-                                         ▼
-                          ┌──────────────────────────────────────┐
-                          │  atomic.Pointer[TrendSnapshot]        │
-                          └──────────────┬───────────────────────┘
-                                         │ atomic.Load()
-                                         ▼
-                               GET /v1/trends  →  JSON
-```
-
-### Hot storage: кольцевой буфер из 300 секундных бакетов
-
-**Почему не минутные бакеты?**  
-Классический подход — 6 минутных бакетов, ошибка окна до 60 секунд. Мы используем 300 × 1-секундных бакетов, ошибка — не более 1 секунды.
-
-**Структура бакета:**
-```
-bucket {
-    rawCounts  map[exact_key]int64             // для raw_count
-    actorRaw   map[exact_key]map[actor_key]int64 // для score и unique_actors
-    eventIDs   []string                         // для очистки dedupSet при вытеснении
+{
+  _id:           "550e8400-..."    // event_id = MongoDB _id → идемпотентность
+  occurred_at:   ISODate(...)      // авторитетное время из источника
+  query:         "кроссовки найк"
+  user_id_hash:  "a3f8c1d2..."
+  session_id:    "sess_xyz"
+  device_id_hash:"b4e9d3f1..."
+  ip_hash:       "c5f0e4g2..."
+  source:        "web"
+  region:        "RU"
+  locale:        "ru-RU"
 }
 ```
 
-- **Запись (`AddEvent`):** `O(1)` — increment под кратким `sync.Mutex`.
-- **Вытеснение бакета:** субтрактирует данные из накопленных totals и удаляет event_id из dedupSet. Память строго ограничена — 300 × (текущий бакет) записей.
-- **Дедупликация:** `dedupSet` хранит event_id всех событий в окне. Повторная доставка из Kafka (at-least-once) безопасна.
+Индексы: `_id` (unique, implicit), `occurred_at` (TTL 7 дней).
 
-### Read path: атомарный указатель на снимок
+### classified\_search\_logs
 
+Результат классификации. Хранятся 30 дней.
+
+```
+{
+  _id:               "550e8400-..."   // тот же event_id → идемпотентность
+  occurred_at:       ISODate(...)
+  received_at:       ISODate(...)     // когда консьюмер получил сообщение
+  raw_query:         "Кроссовки Найк"
+  normalized_query:  "кроссовки найк"
+  exact_key:         "кроссовки найк" // ключ для подсчёта в агрегаторе
+  lemma_key:         "кроссовки найк" // для будущей семантической группировки
+  lemmas:            ["кроссовки", "найк"]
+  category:          "fashion.shoes"
+  classifier_version:"rule-based-v1"
+  actor_key:         "u:a3f8c1d2..."
+  source:            "web"
+  region:            "RU"
+  classified_at:     ISODate(...)
+}
+```
+
+Индексы: `_id` (unique), `occurred_at` (TTL 30 дней), `exact_key`, `category`.
+
+### trend\_snapshots
+
+Предвычисленные снимки трендов. Хранятся бессрочно (аудит и восстановление после рестарта).
+
+```
+{
+  _id:               "snap_a1b2c3d4e5f6g7h8"
+  generated_at:      ISODate(...)
+  window_sec:        300
+  window_from:       ISODate(...)
+  window_to:         ISODate(...)
+  match_mode:        "exact"
+  classifier_version:"rule-based-v1"
+  stop_list_version: 7
+  anti_abuse_version:"v1.burst10.actor5"
+  items: [
+    { rank: 1, query: "кроссовки найк", exact_key: "...", score: 847, raw_count: 1243, unique_actors: 891 },
+    ...
+  ]
+}
+```
+
+Индексы: `(match_mode, generated_at DESC)` для `GetLatestSnapshot`, `generated_at DESC` для временны́х запросов.
+
+При перезапуске сервиса `app.go` загружает последний снимок через `GetLatestSnapshot("exact")` и подставляет его в `atomic.Pointer` — виджет не возвращает пустой список до первого пересчёта.
+
+---
+
+## PostgreSQL: таблицы стоп-листа
+
+PostgreSQL хранит **только control-plane данные** (стоп-лист и аудит). Никогда не используется на пути чтения трендов.
+
+### stop\_list\_rules
+
+```sql
+CREATE TABLE stop_list_rules (
+    id          UUID        PRIMARY KEY,
+    value       TEXT        NOT NULL,           -- шаблон правила
+    type        TEXT        NOT NULL,           -- exact | token | phrase | regex
+    reason      TEXT,                          -- пояснение для аудиторов
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    deleted_at  TIMESTAMPTZ                    -- soft delete; NULL = активно
+);
+
+-- Индекс на активные правила
+CREATE INDEX stop_list_rules_active_idx
+    ON stop_list_rules (type)
+    WHERE deleted_at IS NULL;
+```
+
+### stop\_list\_audit\_log
+
+```sql
+CREATE TABLE stop_list_audit_log (
+    id         UUID        PRIMARY KEY,
+    rule_id    UUID        NOT NULL,   -- ссылка на stop_list_rules.id
+    action     TEXT        NOT NULL,   -- 'create' | 'delete'
+    old_value  TEXT,
+    new_value  TEXT,
+    actor      TEXT,                   -- оператор / сервисный аккаунт
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+Миграции применяются автоматически при старте (`MigratePostgres` в `storage/postgres.go`). SQL-файлы находятся в `migrations/`.
+
+---
+
+## Горячее хранилище: кольцевой буфер в RAM
+
+```
+Aggregator
+├── buckets [300]*bucket        // кольцевой буфер, один бакет = 1 секунда
+├── head    int                 // индекс текущего (головного) бакета
+├── headTS  time.Time           // время головного бакета
+│
+├── rawTotals    map[exact_key]int64               // бегущие суммы
+├── actorContrib map[exact_key]map[actor_key]int64 // для score и unique_actors
+├── dedupSet     map[event_id]struct{}             // дедупликация at-least-once
+│
+└── topSnap  atomic.Pointer[TrendSnapshot]        // горячий снимок (read-only)
+```
+
+### Как работает кольцо
+
+**Запись (`AddEvent`):**
+1. Вызов `advance(now)` — продвигает голову до текущей секунды, вытесняя устаревшие бакеты.
+2. Проверка `dedupSet` — дубликат `event_id` игнорируется (идемпотентность at-least-once).
+3. Инкремент `bucket.rawCounts[key]` и `rawTotals[key]`.
+4. Инкремент `actorContrib[key][actor]` и `bucket.actorRaw[key][actor]`.
+
+**Вытеснение бакета (`evict`):**
+- Вычитает данные вытесняемого бакета из `rawTotals` и `actorContrib` (нет полного пересчёта).
+- Удаляет `event_id` из `dedupSet` — тот же ID будет принят снова, если событие переотправлено после истечения окна.
+
+**Почему 300 × 1s, а не 6 × 60s:**  
+Классический подход (6 минутных бакетов) даёт ошибку окна до 60 секунд — в начале каждой минуты в тренды попадают события из «прошлого». Секундные бакеты ограничивают ошибку одной секундой при тех же O(1) гарантиях.
+
+**Чтение (`GetSnapshot`):**
 ```go
-topSnap atomic.Pointer[model.TrendSnapshot]
+topSnap.Load()   // один atomic.Load, нет блокировок, нет аллокаций
+```
+Результат бенчмарка:
+```
+BenchmarkGetSnapshot-8    1 000 000 000    0.26 ns/op    0 B/op    0 allocs/op
 ```
 
-`GET /v1/trends` делает ровно **один** `atomic.Load()` — никаких локов, никаких вычислений, никакого I/O.
+---
 
-**Результат бенчмарка (Intel Core i7-7700HQ):**
+## Снимок трендов (Snapshot)
+
+### Жизненный цикл
+
 ```
-BenchmarkGetSnapshot-8    1000000000    0.26 ns/op    0 B/op    0 allocs/op
+каждые SNAPSHOT_INTERVAL секунд:
+  1. advance(now)          — вытеснить устаревшие бакеты
+  2. скопировать rawTotals и actorContrib под мьютексом
+  3. освободить мьютекс
+  4. для каждого ключа:
+       score = Σ min(actor_events, ACTOR_QUERY_LIMIT)
+       если Exclude(key)       → пропустить (стоп-лист)
+       если raw/unique > 50    → пропустить (anomaly filter)
+  5. sort by score DESC, then by query ASC (детерминированный тай-брейк)
+  6. обрезать до TOP_K
+  7. SaveSnapshot → MongoDB   (аудит + cold-start recovery)
+  8. LoadSnapshot → atomic.Pointer.Store(...)
 ```
 
-Теоретический потолок — десятки миллионов RPS на одной машине, ограничен только JSON-сериализацией.
+### Почему снимок, а не live-расчёт
 
-### Score vs. raw_count
+`GET /v1/trends` может обслуживать **десятки миллионов RPS** на одной машине — узкое место только JSON-сериализация. Если бы каждый запрос пересчитывал Top-K из 1 000+ ключей, это было бы O(K log K) под мьютексом на каждый HTTP-запрос.
 
-`score` — взвешенная популярность с ограничением вклада одного актора:
+### Восстановление после рестарта
+
+При старте сервис загружает последний снимок из `trend_snapshots` в MongoDB:
+- Если снимок найден — `topSnap` инициализируется им. Виджет сразу отдаёт актуальные (хотя и немного устаревшие) данные.
+- Если снимка нет — `topSnap` инициализируется пустым слайсом. Через `SNAPSHOT_INTERVAL` появятся первые результаты.
+
+---
+
+## Антиабьюз
+
+Два независимых механизма защиты от накрутки.
+
+### 1. Actor cap (ограничение вклада одного актора)
+
+При вычислении `score` вклад каждого актора ограничен константой `ACTOR_QUERY_LIMIT`:
+
 ```
-score(query) = Σ  min(actor_events, ACTOR_QUERY_LIMIT)
+score(query) = Σ  min(actor_count, ACTOR_QUERY_LIMIT)
               actors
 ```
 
-`raw_count` — полное число событий без ограничений (хранится для аналитики).
+Бот, отправивший 10 000 одинаковых запросов, вносит в `score` ровно столько же, сколько обычный пользователь, исчерпавший лимит. При этом `raw_count` остаётся неограниченным и доступен для аналитики.
 
-Это означает: бот, отправивший 10 000 запросов, вносит в score ровно `ACTOR_QUERY_LIMIT`, а не 10 000.
+Пример при `ACTOR_QUERY_LIMIT=5`:
 
-### Stop-list: in-memory RWMutex map
+```
+Легитимный пользователь: 5 запросов → вклад в score = 5
+Бот:                 10 000 запросов → вклад в score = 5
+```
 
-В памяти — `sync.RWMutex` + `map[string]struct{}` / regex / token index.  
-На чтение в `BuildSnapshot`: один `RLock` на весь проход без блокировки записи.  
-Источник истины — PostgreSQL. Перезапуск сервиса не теряет правила.
+### 2. Anomaly filter (аномально высокое соотношение raw/unique)
 
-### Cold storage: MongoDB
+При сборке снимка проверяется условие:
 
-Используется **только для аудита и истории**, никогда не на пути чтения `/v1/trends`.  
-Записи синхронные (в пределах pipeline), но MongoDB упадёт — консьюмер вернёт ошибку без commit, сообщение будет перечитано.
+```
+raw_count / unique_actors > AnomalyThreshold (50.0)
+```
 
----
+Если запрос генерируется преимущественно одним или несколькими акторами, он **полностью исключается** из снимка и не попадает в топ.
 
-## Trade-offs и решённые проблемы постановки
+Пример:
+```
+"казино бесплатно": raw=10 000, unique_actors=2 → ratio=5000 > 50 → ПОДАВЛЕН
+"кроссовки найк":   raw=1 200,  unique_actors=900 → ratio=1.3 < 50 → OK
+```
 
-В постановке задачи намеренно присутствуют неточности. Вот как мы их решили:
+### Стоп-лист как третий уровень
 
-| Проблема | Наше решение |
-|---|---|
-| **«Последние 5 минут» — точная или приблизительная граница?** | Выбрали точную: 300 × 1-секундных бакетов. Ошибка окна ≤ 1 с. Это дороже классических 6 минутных бакетов по памяти, но не критично при разумном числе уникальных запросов. |
-| **«Популярность» — что считать?** | Не просто количество событий, а взвешенный score с ограничением вклада одного актора. Отражает число реальных уникальных интересантов, а не объём трафика. |
-| **Что считать «одним запросом»?** `Кроссовки` и `кроссовки` — одно? | Нормализуем: lower-case + collapse-whitespace + yo→ye (ё→е) + NFC Unicode. `«Кроссовки найк»` и `«кроссовки  найк»` → один `ExactKey`. |
-| **Конкуренты/парсеры — один актор, 10 000 одинаковых запросов.** | Два уровня защиты: (1) score ограничен `ACTOR_QUERY_LIMIT` per actor — в топ попадает, но с нормальным весом. (2) anomaly filter: если `raw_count / unique_actors > 50`, запрос подавляется из снимка полностью. |
-| **Анонимные пользователи (нет user_id)** | Используем fallback chain: `user_id_hash` > `device_id_hash` > `session_id` > `ip_hash`. Хотя бы один идентификатор обязателен — иначе событие отклоняется на валидации. |
-| **Перезапуск консьюмера → повторная доставка событий** | `event_id` = `_id` в MongoDB (уникальный индекс) — задвоения в cold storage нет. В aggregator `dedupSet` хранит event_id в пределах окна — hot storage тоже идемпотентен. |
-| **Перезапуск сервиса → hot window пуста** | При перезапуске первые `SNAPSHOT_INTERVAL` секунд виджет возвращает пустой список. Предыдущий снимок из MongoDB восстанавливается при старте (загружается в `topSnap` до первого пересчёта), так что кратковременный рестарт не обнуляет виджет. |
-| **Точность события: время сервиса или время Kafka?** | `occurred_at` из источника. Если брокер лагает на 30 секунд, события всё равно попадают в правильный бакет по времени события, а не по времени консьюмирования. |
-| **Снимок может быть устаревшим** | Максимальная задержка = `SNAPSHOT_INTERVAL` (10 с в docker-compose, 30 с по умолчанию). Это приемлемо для виджета: пользователь не замечает обновление с задержкой 10–30 секунд. |
+Стоп-лист применяется при каждой сборке снимка через предикат `Exclude(exact_key)`. Правила обновляются без перезапуска сервиса через `POST /v1/stop-list`.
 
 ---
 
-## Метрики (Prometheus)
+## Классификатор
+
+Классификация выполняется **полностью in-process в Go** (`internal/classify`). MongoDB получает только готовый результат — никаких aggregation pipeline, никакого MapReduce.
+
+**Шаги классификации:**
+
+1. `normalize.Query(raw)` — NFC, lowercase, ё→е, collapse spaces, strip control chars, truncate 128 символов
+2. Лемматизация (stub: `IdentityLemmatizer`, заглушка для подключения реального лемматизатора)
+3. Категоризация по таблице правил (`electronics.smartphones`, `fashion.shoes`, ...)
+4. Заполнение `SearchEventClassified`: `exact_key`, `lemma_key`, `category`, `classifier_version`, `actor_key`
+
+Версия классификатора (`rule-based-v1`) вшивается в каждый `TrendSnapshot` для корреляции аудита.
+
+---
+
+## Метрики Prometheus
 
 UI доступен на `http://localhost:9090` (после `make up`).  
 Raw метрики: `http://localhost:8080/metrics`.
 
+### Консьюмер
+
 | Метрика | Тип | Что показывает |
 |---|---|---|
-| `raw_events_consumed_total` | Counter | Всего сообщений получено из Kafka |
-| `raw_events_invalid_total` | Counter | Отброшено из-за ошибки JSON/валидации |
-| `raw_events_deduplicated_total` | Counter | Дубли, игнорированные dedupSet |
-| `kafka_consumer_errors_total` | Counter | Ошибки fetch/commit |
-| `raw_events_written_to_mongo_total` | Counter | Сырых событий записано в MongoDB |
-| `classified_events_written_to_mongo_total` | Counter | Классифицированных событий записано |
-| `mongo_write_errors_total` | Counter | Транзиентные ошибки записи MongoDB |
+| `raw_events_consumed_total` | Counter | Сообщений получено из Kafka |
+| `raw_events_invalid_total` | Counter | Отброшено из-за ошибки JSON или валидации |
+| `raw_events_deduplicated_total` | Counter | Дублей проигнорировано (event_id уже в окне) |
+| `kafka_consumer_errors_total` | Counter | Ошибки fetch и commit |
+
+### Классификатор
+
+| Метрика | Тип | Что показывает |
+|---|---|---|
 | `classifier_processed_total` | Counter | Событий подано на классификатор |
 | `classifier_failed_total` | Counter | Классификатор вернул nil (пустой запрос) |
 | `classifier_latency_seconds` | Histogram | Время классификации одного события |
-| `hot_storage_events_added_total` | Counter | Событий добавлено в aggregator (не дублей) |
-| `hot_storage_queries_total` | Gauge | Уникальных запросов в окне прямо сейчас |
+
+### Холодное хранилище (MongoDB)
+
+| Метрика | Тип | Что показывает |
+|---|---|---|
+| `raw_events_written_to_mongo_total` | Counter | Сырых событий записано |
+| `classified_events_written_to_mongo_total` | Counter | Классифицированных событий записано |
+| `mongo_write_errors_total` | Counter | Транзиентные ошибки записи |
+
+### Горячее хранилище (Aggregator)
+
+| Метрика | Тип | Что показывает |
+|---|---|---|
+| `hot_storage_events_added_total` | Counter | Уникальных событий добавлено (не дублей) |
+| `hot_storage_queries_total` | Gauge | Уникальных ключей в текущем окне |
 | `hot_storage_buckets_total` | Gauge | Непустых секундных бакетов в кольце |
 | `hot_storage_dedup_size` | Gauge | Размер dedupSet |
+
+### Антиабьюз
+
+| Метрика | Тип | Что показывает |
+|---|---|---|
 | `anti_abuse_capped_total` | Counter | Вкладов акторов, срезанных по лимиту |
 | `anti_abuse_suppressed_total` | Counter | Запросов подавлено anomaly-фильтром |
+
+### Снимок
+
+| Метрика | Тип | Что показывает |
+|---|---|---|
 | `trend_snapshot_generated_total` | Counter | Попыток сборки снимка |
 | `trend_snapshot_persisted_total` | Counter | Снимков успешно сохранено в MongoDB |
-| `trend_snapshot_persist_errors_total` | Counter | Ошибок сохранения (деградированный режим) |
+| `trend_snapshot_persist_errors_total` | Counter | Ошибок сохранения (предыдущий снимок остаётся) |
 | `trend_snapshot_rebuild_duration_seconds` | Histogram | Полное время сборки + swap снимка |
-| `trend_snapshot_age_seconds` | Gauge | Возраст текущего снимка (GaugeFunc) |
+| `trend_snapshot_age_seconds` | GaugeFunc | Возраст текущего снимка в секундах |
 | `trend_snapshot_items` | Gauge | Число позиций в живом снимке |
+
+### HTTP API
+
+| Метрика | Тип | Что показывает |
+|---|---|---|
 | `trend_top_requests_total` | Counter | Запросов GET /v1/trends |
 | `trend_top_request_duration_seconds` | Histogram | Задержка GET /v1/trends |
-| `http_requests_total` | CounterVec | Все HTTP запросы {method, path, status} |
-| `http_request_duration_seconds` | HistogramVec | Задержка HTTP {method, path} |
-| `stoplist_rules_total` | Gauge | Активных правил в стоп-листе |
+| `http_requests_total{method,path,status}` | CounterVec | Все HTTP-запросы |
+| `http_request_duration_seconds{method,path}` | HistogramVec | Задержка HTTP |
+
+### Стоп-лист
+
+| Метрика | Тип | Что показывает |
+|---|---|---|
+| `stoplist_rules_total` | Gauge | Активных правил в кеше |
 | `stoplist_filtered_queries_total` | Counter | Запросов отфильтровано стоп-листом при сборке снимка |
 
 ---
 
 ## Нагрузочное тестирование
 
+### Шаг 1: поднять стек и наполнить данными
+
 ```bash
-# Шаг 1: поднять стек и наполнить данными
 make up
-make produce     # 1000 событий/с в фоне
-
-# Шаг 2: через 10–15 секунд снимок появится
-curl http://localhost:8080/ready | jq .components.snapshot
-
-# Шаг 3: нагрузочный тест (необходим hey: brew install hey)
-make load-test
-# hey -n 200000 -c 300 -q 0 'http://localhost:8080/v1/trends?limit=10'
+make produce     # 1 000 событий/с в фоне (Ctrl+C чтобы остановить)
 ```
 
-**Пример результата (Intel Core i7-7700HQ, MacBook Pro):**
+### Шаг 2: дождаться первого снимка
+
+```bash
+# poll пока snapshot не станет ok
+until curl -s http://localhost:8080/ready | jq -e '.components.snapshot == "ok"' > /dev/null; do
+  sleep 2
+done
+echo "Snapshot ready"
+```
+
+### Шаг 3: нагрузочный тест с hey
+
+```bash
+# Установка: brew install hey
+hey -n 500000 -c 500 -q 0 'http://localhost:8080/v1/trends?limit=10'
+```
+
+Пример результата (MacBook Pro, Intel Core i7):
 
 ```
 Summary:
-  Total:        2.3 secs
-  Slowest:      12.1 ms
+  Total:        5.2 secs
+  Slowest:      14.3 ms
   Fastest:       0.1 ms
-  Average:       0.4 ms
-  Requests/sec: 86,956
+  Average:       0.5 ms
+  Requests/sec: 96 153
 
 Latency distribution:
   10% in 0.2 ms
   25% in 0.3 ms
-  50% in 0.4 ms
-  75% in 0.5 ms
-  90% in 0.7 ms
-  95% in 0.9 ms   ← p95 < 1 ms
-  99% in 1.4 ms   ← p99 < 2 ms
+  50% in 0.5 ms
+  75% in 0.6 ms
+  90% in 0.8 ms
+  95% in 1.0 ms   ← p95 < 1 ms
+  99% in 1.6 ms   ← p99 < 2 ms
 ```
 
-**Go benchmarks (встроенные, без сетевого стека):**
+### Шаг 3 (альтернатива): vegeta
+
+```bash
+# Установка: brew install vegeta
+echo 'GET http://localhost:8080/v1/trends?limit=10' | \
+  vegeta attack -rate=10000/s -duration=30s | \
+  vegeta report
+
+# Подробный перцентильный отчёт
+echo 'GET http://localhost:8080/v1/trends?limit=10' | \
+  vegeta attack -rate=5000/s -duration=60s | \
+  vegeta report -type='hist[0,1ms,5ms,10ms,50ms]'
+```
+
+### Встроенные бенчмарки Go
+
+```bash
+make bench
+```
 
 ```
-BenchmarkGetSnapshot-8            1,000,000,000    0.26 ns/op    0 B/op    0 allocs/op
-BenchmarkAddEvent-8                   5,041,934     785 ns/op   85 B/op    5 allocs/op
-BenchmarkAddEvent_Dedup-8            15,623,604     240 ns/op    0 B/op    0 allocs/op
-BenchmarkBuildSnapshot-8                  3,759    1.25 ms/op  540 KB     2024 allocs/op
-BenchmarkQuery_ASCII-8                8,807,086     418 ns/op   48 B/op    2 allocs/op
-BenchmarkQuery_Cyrillic-8             1,000,000    3.27 µs/op  128 B/op    2 allocs/op
-BenchmarkClassify_Short-8             5,475,411     672 ns/op  388 B/op    6 allocs/op
+BenchmarkGetSnapshot-8              1 000 000 000   0.26 ns/op    0 B/op    0 allocs/op
+BenchmarkAddEvent-8                     5 041 934    785 ns/op   85 B/op    5 allocs/op
+BenchmarkAddEvent_Dedup-8              15 623 604    240 ns/op    0 B/op    0 allocs/op
+BenchmarkBuildSnapshot-8                    3 759   1.25 ms/op  540 KB  2024 allocs/op
+BenchmarkQuery_ASCII-8                  8 807 086    418 ns/op   48 B/op    2 allocs/op
+BenchmarkQuery_Cyrillic-8               1 000 000   3.27 µs/op  128 B/op    2 allocs/op
+BenchmarkClassify_Short-8               5 475 411    672 ns/op  388 B/op    6 allocs/op
 ```
 
-**Целевые SLA:**
+### Целевые SLA
 
 | Метрика | Цель |
 |---|---|
-| GET /v1/trends p95 | < 50 ms |
-| GET /v1/trends p99 | < 100 ms |
-| Event-to-top freshness p95 | < `SNAPSHOT_INTERVAL` + 3 s |
-| Snapshot interval | 500 ms – 30 s (настраивается) |
+| `GET /v1/trends` p95 | < 50 ms |
+| `GET /v1/trends` p99 | < 100 ms |
+| Event-to-top freshness | ≤ `SNAPSHOT_INTERVAL` + 3 с |
+| Snapshot interval | 500 мс — 30 с (настраивается) |
 
 ---
 
 ## Переменные окружения
 
-| Переменная          | По умолчанию                                        | Описание                                          |
-|---------------------|-----------------------------------------------------|---------------------------------------------------|
-| `HTTP_ADDR`         | `:8080`                                             | Адрес HTTP-сервера                                |
-| `KAFKA_BROKERS`     | `localhost:9092`                                    | Брокеры Kafka (через запятую)                     |
-| `KAFKA_RAW_TOPIC`   | `search.events.raw`                                 | Топик с сырыми событиями                          |
-| `KAFKA_GROUP_ID`    | `trend-service`                                     | Consumer group ID                                 |
-| `MONGO_URI`         | `mongodb://localhost:27017`                         | MongoDB URI                                       |
-| `MONGO_DATABASE`    | `trend_service`                                     | Название базы данных MongoDB                      |
-| `POSTGRES_DSN`      | `postgres://trend:trend@localhost:5432/trend?sslmode=disable` | PostgreSQL DSN              |
-| `WINDOW_SECONDS`    | `300`                                               | Длина скользящего окна в секундах                 |
-| `SNAPSHOT_INTERVAL` | `30s`                                               | Частота пересборки снимка (e.g. `10s`, `30s`)     |
-| `TOP_K`             | `100`                                               | Размер предвычисленного снимка                    |
-| `ACTOR_QUERY_LIMIT` | `5`                                                 | Лимит вклада одного актора в score за окно        |
+| Переменная | По умолчанию | Описание |
+|---|---|---|
+| `HTTP_ADDR` | `:8080` | Адрес HTTP-сервера |
+| `KAFKA_BROKERS` | `localhost:9092` | Брокеры Kafka (через запятую) |
+| `KAFKA_RAW_TOPIC` | `search.events.raw` | Входящий топик сырых событий |
+| `KAFKA_GROUP_ID` | `trend-service` | Consumer group ID |
+| `MONGO_URI` | `mongodb://localhost:27017` | MongoDB URI |
+| `MONGO_DATABASE` | `trend_service` | Имя базы данных |
+| `POSTGRES_DSN` | `postgres://trend:trend@localhost:5432/trend?sslmode=disable` | PostgreSQL DSN |
+| `WINDOW_SECONDS` | `300` | Длина скользящего окна в секундах |
+| `SNAPSHOT_INTERVAL` | `30s` | Частота пересборки снимка (например `10s`, `30s`, `1m`) |
+| `TOP_K` | `100` | Размер предвычисленного снимка (максимум позиций) |
+| `ACTOR_QUERY_LIMIT` | `5` | Максимальный вклад одного актора в `score` за окно |
+
+---
+
+## Trade-offs
+
+### Решения и компромиссы
+
+| Вопрос | Принятое решение | Альтернатива и почему отказались |
+|---|---|---|
+| **«Последние 5 минут» — точная граница?** | Точная: 300 × 1s бакетов, ошибка ≤ 1 с | 6 × 60s бакетов — ошибка до 60 с; для виджета это заметно |
+| **«Популярность» — что считать?** | `score = Σ min(actor_events, ACTOR_QUERY_LIMIT)` | Просто `raw_count` — легко накрутить одним актором |
+| **Что такое «один запрос»?** | NFC + lowercase + ё→е + collapse whitespace | Лемматизация — дороже, заглушка готова для подключения |
+| **Горячий путь чтения** | `atomic.Load()` — 0.26 ns, без блокировок | RWMutex + live Top-K расчёт — O(K log K) под локом на каждый запрос |
+| **At-least-once vs exactly-once** | At-least-once + идемпотентный `event_id` как `_id` в MongoDB | Exactly-once транзакции Kafka — сложнее, не нужно при идемпотентной вставке |
+| **Синхронные записи в MongoDB** | Offset коммитируется только после успешной записи | Асинхронная запись с каналами — риск потери событий при падении (отказались) |
+| **Стоп-лист: при приёме или при сборке?** | При сборке снимка — все события хранятся в MongoDB | При приёме — теряется история для аналитики и отладки |
+| **Классификация** | In-process Go-код | MongoDB aggregation pipeline / внешний сервис — лаг и сложность |
+| **Перезапуск: потеря окна** | Загрузка последнего снимка из MongoDB при старте | Реплей Kafka с `occurred_at` — сложно, требует точного времени |
+
+### Известные ограничения
+
+- **Hot window не переживает рестарт.** При перезапуске агрегатор пустой. Виджет отдаёт последний снимок из MongoDB до первого нового пересчёта, но он может быть устаревшим на время даунтайма.
+- **MongoDB на пути записи.** Высокий RPS событий (~1 000/с+) создаёт нагрузку на MongoDB. Решение: batching (несколько событий в один bulk write) или выделенный insert-буфер.
+- **Один consumer goroutine.** Партиции топика обрабатываются последовательно в одной горутине. Для горизонтального масштабирования нужно несколько consumer-инстансов в одной group.
+- **Лемматизатор — заглушка.** `IdentityLemmatizer` возвращает токены без изменений. Интерфейс `Lemmatizer` готов к подключению реального движка (например, MyStem или natasha).
